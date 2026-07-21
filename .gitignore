@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+scripts/patch_personal.py
+scripts/verify_personal.sh
+settings/params-backup.local.json
