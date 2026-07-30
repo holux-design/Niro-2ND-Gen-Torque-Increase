@@ -8,10 +8,8 @@ and re-running is a no-op:
                                          STEER_DRIVER_ALLOWANCE / STEER_THRESHOLD  (CAN-FD branch)
   - opendbc/safety/modes/hyundai_canfd.h max_torque / max_rate_up / max_rate_down / max_rt_delta
   - opendbc/car/torque_data/override.toml self-tune seed for KIA_NIRO_EV_2ND_GEN
-  - selfdrive/controls/controlsd.py      lane-change jerk smoothing (on/off file-driven, ON by default)
+  - selfdrive/controls/controlsd.py      baked lane-change jerk smoothing (always on)
   - selfdrive/controls/lib/latcontrol_torque.py  baked mid-speed KP damping (settled tail, no toggle)
-  - opendbc/car/hyundai/carcontroller.py live speed-interpolated STEER_DELTA_UP "dynamic turn-in rate" (on/off, ON by default)
-  - selfdrive/ui/mici/.../toggles.py     tune toggles (dynamic turn-in, lane-change smoothing)
 
 Usage:  python3 patch_opendbc.py [OPENPILOT_ROOT]   (default: /data/openpilot)
 
@@ -22,24 +20,12 @@ import re, sys, os
 
 # --- desired values -----------------------------------------------------------
 STEER_MAX        = 409   # openpilot CarControllerParams (values.py, CAN-FD branch)
-STEER_DELTA_UP   = 3     # ramp-up rate (turn-in) DEFAULT; live-overridable via dynamic turn-in below
+STEER_DELTA_UP   = 3     # ramp-up rate (turn-in)
 STEER_DELTA_DOWN = 4     # ramp-down rate (turn-EXIT unwind); 4 = 3x409/270 rounded to achievable, tuned by feel
 MAX_TORQUE       = 409   # panda safety struct (hyundai_canfd.h) -- must equal STEER_MAX
-MAX_RATE_UP      = 8     # panda rate-up CEILING -- must cover max dynamic turn-in rate (6)
+MAX_RATE_UP      = 3     # panda rate-up -- must equal STEER_DELTA_UP
 MAX_RATE_DOWN    = 4     # panda rate-down -- must equal STEER_DELTA_DOWN
-MAX_RT_DELTA     = 280   # panda RT window; covers rate 8 over 250ms (8*25=200) with margin
-
-# EXPERIMENTAL (2026-07-21): speed-interpolated STEER_DELTA_UP "Dynamic Turn-in Rate".
-# Replaces the 4-way steer-up selector (2026-07-20). ON by default via DYNAMIC_TURN_IN_FILE
-# (absent or "on" = ON; literal "off" = flat 3 everywhere). When ON, rate_up follows the same
-# speed grid as KP damping: np.interp on [10,15,20,30] m/s = [6,5,4,3], clamp to 2 at/above
-# 30 m/s (108 km/h). Panda max_rate_up=8 remains the CEILING -- no reflash when toggling.
-DYNAMIC_TURN_IN_FILE     = "/data/dynamic_turn_in"
-DYNAMIC_TURN_IN_VERSION  = "v1"
-DYNAMIC_TURN_IN_GRID     = "[10, 15, 20, 30]"   # m/s; matches KP-DAMP grid
-DYNAMIC_TURN_IN_RATES    = "[6, 5, 4, 3]"      # rate_up at grid points below 30 m/s
-DYNAMIC_TURN_IN_HIGHWAY  = 2                     # rate_up at/above 30 m/s
-DYNAMIC_TURN_IN_OFF      = 3                     # flat rate_up when toggle OFF (= settled tune)
+MAX_RT_DELTA     = 100   # panda RT window; covers rate 3 over 250ms (3*25=75) with margin
 
 # Driver takeover feel (Star Pilot values; sunnypilot CAN-FD stock is 250/250).
 # ALLOWANCE = how much driver torque openpilot ignores before yielding (it fully yields at
@@ -60,19 +46,15 @@ SEED_PLATFORM         = "KIA_NIRO_EV_2ND_GEN"
 SEED_LAT_ACCEL_FACTOR = 3.10
 SEED_FRICTION         = 0.10
 
-# Lane-change jerk smoothing (SETTLED 2026-07-16: simple on/off, ON by default).
+# Lane-change jerk smoothing (SETTLED 2026-07-16, baked 2026-07-22: always on).
 # The model's lane-change plan demands lateral jerk up to the ISO limit (5.0 m/s^3 = 6.6 raw
 # torque/frame), but the torque slew delivers only 3-4/frame -> 0.5s pinned lag -> windup ->
 # overshoot ("released abruptly, then catches itself", ping-pong; confirmed in rlogs 2026-07-09).
 # Fix: while a lane change is active, pre-clamp the desired-curvature RATE to a fraction of the
 # ISO jerk limit, ramping back to 1.0 over T seconds (tightest at initiation, Star Pilot-style).
 # Jerk-only: the lateral-ACCEL ceiling is untouched, so curve-holding can never be starved.
-# History: started as a 4-way selector (light/medium/strong); after test-driving the user settled
-# on "strong" -> v2 bakes those params in behind an on/off dev toggle. File semantics flipped for
-# fresh-install defaults: /data/lane_smooth ABSENT or "on" = ON; only literal "off" disables.
-LC_SMOOTH_FILE    = "/data/lane_smooth"
-LC_SMOOTH_VERSION = "v2"
-LC_SMOOTH_PARAMS  = "(0.30, 6.0)"  # (initial factor f0, ramp seconds T) = the old "strong"
+LC_SMOOTH_MARKER = "LC-SMOOTH-BAKED"
+LC_SMOOTH_PARAMS = "(0.30, 6.0)"  # (initial factor f0, ramp seconds T)
 
 # SETTLED 2026-07-21: mid-speed KP damping baked into INTERP_SPEEDS/KP_INTERP (no toggle).
 # Diagnosed 2026-07-14 from rlogs: ~2 Hz stick-slip limit cycle at city speeds from high KP +
@@ -172,27 +154,25 @@ def apply_personal_patches():
 
 
 def patch_lane_smooth_controlsd():
-    """Lane-change jerk smoothing in controlsd (see LC_SMOOTH_* constants).
+    """Bake lane-change jerk smoothing into controlsd (see LC_SMOOTH_* constants).
     Pre-clamps the desired-curvature rate during lane changes, before the stock clip_curvature
-    call (which then runs unchanged -- the ISO accel ceiling is untouched). ON by default
-    (/data/lane_smooth absent or 'on'); only literal 'off' disables. Idempotent via the versioned
-    marker; any older LC-SMOOTH injection is auto-upgraded by restoring the .orig-tune backup."""
+    call (which then runs unchanged -- the ISO accel ceiling is untouched). Always on.
+    Idempotent via LC_SMOOTH-BAKED marker; older LC-SMOOTH injections auto-upgrade via backup."""
     if not os.path.exists(CONTROLSD):
         print(f"  WARNING: {CONTROLSD} not found -- lane-change smoothing NOT applied")
         return
     with open(CONTROLSD) as f:
         txt = f.read()
-    marker = f"LC-SMOOTH {LC_SMOOTH_VERSION}"
-    if marker in txt:
-        print(f"  [controlsd.py] lane-change smoothing {LC_SMOOTH_VERSION} already present (no change)")
+    if LC_SMOOTH_MARKER in txt:
+        print(f"  [controlsd.py] lane-change smoothing already baked ({LC_SMOOTH_MARKER}, no change)")
         return
-    if "LC-SMOOTH" in txt:  # older version -> upgrade: start over from the pristine backup
+    if "LC-SMOOTH" in txt:
         if not os.path.exists(CONTROLSD + BAK):
             print("  [controlsd.py] old LC-SMOOTH found but no backup to restore -- upgrade by hand (see CLAUDE.md)")
             return
         with open(CONTROLSD + BAK) as f:
             txt = f.read()
-        print(f"  [controlsd.py] old LC-SMOOTH found -- restored stock from backup, upgrading to {LC_SMOOTH_VERSION}")
+        print(f"  [controlsd.py] old LC-SMOOTH removed -- restored stock from backup, baking {LC_SMOOTH_MARKER}")
     imp_anchor = "from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature\n"
     clip_anchor = "    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)\n"
     if imp_anchor not in txt or txt.count(clip_anchor) != 1:
@@ -202,45 +182,32 @@ def patch_lane_smooth_controlsd():
     txt = txt.replace(imp_anchor,
                       "from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, MAX_LATERAL_JERK  # LC-SMOOTH import\n", 1)
     block = (
-        "    # LC-SMOOTH " + LC_SMOOTH_VERSION + ": lane-change jerk smoothing (on/off via " + LC_SMOOTH_FILE + ", default ON; niro-tune, removable)\n"
+        "    # " + LC_SMOOTH_MARKER + ": lane-change jerk smoothing (always on, " + LC_SMOOTH_PARAMS + "; niro-tune, removable)\n"
         "    if not hasattr(self, \"_lcs\"):\n"
-        "      self._lcs = {\"active\": False, \"elapsed\": 0.0, \"level\": None, \"frame\": 0, \"prev_in_lc\": False}\n"
+        "      self._lcs = {\"active\": False, \"elapsed\": 0.0, \"prev_in_lc\": False}\n"
         "    _lcs = self._lcs\n"
-        "    _lcs[\"frame\"] += 1\n"
         "    _lcs_in_lc = CC.latActive and model_v2.meta.laneChangeState in (LaneChangeState.laneChangeStarting,\n"
         "                                                                    LaneChangeState.laneChangeFinishing)\n"
-        "    if not _lcs_in_lc and not _lcs[\"active\"] and _lcs[\"frame\"] % 500 == 1:  # re-read only between maneuvers\n"
-        "      _lcs_on = True  # absent file = ON (default)\n"
-        "      try:\n"
-        "        with open(\"" + LC_SMOOTH_FILE + "\") as _f:\n"
-        "          _lcs_on = _f.read().strip() != \"off\"\n"
-        "      except OSError:\n"
-        "        pass\n"
-        "      _lcs[\"level\"] = " + LC_SMOOTH_PARAMS + " if _lcs_on else None\n"
-        "    if _lcs[\"level\"] is not None:\n"
-        "      if _lcs_in_lc and not _lcs[\"prev_in_lc\"]:\n"
-        "        _lcs[\"active\"], _lcs[\"elapsed\"] = True, 0.0  # latch at each maneuver start\n"
-        "      if _lcs[\"active\"]:\n"
-        "        _f0, _tt = _lcs[\"level\"]\n"
-        "        _lcs[\"elapsed\"] = min(_lcs[\"elapsed\"] + DT_CTRL, _tt)\n"
-        "        if _lcs[\"elapsed\"] >= _tt and not _lcs_in_lc:\n"
-        "          _lcs[\"active\"] = False  # ramp complete and maneuver over\n"
-        "        _factor = _f0 + (1.0 - _f0) * (_lcs[\"elapsed\"] / _tt)\n"
-        "        if _lcs[\"active\"] and _factor < 1.0:\n"
-        "          _rate = (MAX_LATERAL_JERK * _factor) / (max(CS.vEgo, 1.0) ** 2) * DT_CTRL\n"
-        "          new_desired_curvature = min(max(new_desired_curvature, self.desired_curvature - _rate),\n"
-        "                                      self.desired_curvature + _rate)\n"
-        "    else:\n"
-        "      _lcs[\"active\"] = False\n"
+        "    if _lcs_in_lc and not _lcs[\"prev_in_lc\"]:\n"
+        "      _lcs[\"active\"], _lcs[\"elapsed\"] = True, 0.0\n"
+        "    if _lcs[\"active\"]:\n"
+        "      _f0, _tt = " + LC_SMOOTH_PARAMS + "\n"
+        "      _lcs[\"elapsed\"] = min(_lcs[\"elapsed\"] + DT_CTRL, _tt)\n"
+        "      if _lcs[\"elapsed\"] >= _tt and not _lcs_in_lc:\n"
+        "        _lcs[\"active\"] = False\n"
+        "      _factor = _f0 + (1.0 - _f0) * (_lcs[\"elapsed\"] / _tt)\n"
+        "      if _lcs[\"active\"] and _factor < 1.0:\n"
+        "        _rate = (MAX_LATERAL_JERK * _factor) / (max(CS.vEgo, 1.0) ** 2) * DT_CTRL\n"
+        "        new_desired_curvature = min(max(new_desired_curvature, self.desired_curvature - _rate),\n"
+        "                                    self.desired_curvature + _rate)\n"
         "    _lcs[\"prev_in_lc\"] = _lcs_in_lc\n"
     )
     txt = txt.replace(clip_anchor, block + clip_anchor, 1)
     with open(CONTROLSD, "w") as f:
         f.write(txt)
-    print(f"  [controlsd.py] lane-change jerk smoothing {LC_SMOOTH_VERSION} added (ON by default, {LC_SMOOTH_PARAMS})")
+    print(f"  [controlsd.py] lane-change jerk smoothing baked ({LC_SMOOTH_MARKER}, {LC_SMOOTH_PARAMS})")
 
 
-TUNE_TOGGLE_UI_MARKERS = ("LC-SMOOTH-UI v5", "DYNAMIC-TURN-IN-UI v2")
 TUNE_TOGGLE_UI_FAMILIES = ("LC-SMOOTH-UI", "KP-DAMP-UI", "DELTA-UP-UI", "DYNAMIC-TURN-IN-UI")
 
 
@@ -268,69 +235,33 @@ def remove_tune_toggles_from_developer():
         return
 
 
-def _togglesui_load_for_upgrade():
-    """Read toggles.py; restore the pristine backup if an outdated tune-toggle injection is present."""
+def remove_tune_toggles_ui():
+    """Strip tune toggles from Toggles menu (features baked or removed)."""
+    if not os.path.exists(TOGGLESUI):
+        return
     with open(TOGGLESUI) as f:
         txt = f.read()
-    outdated = any(
-        m in txt and not any(cm in txt for cm in TUNE_TOGGLE_UI_MARKERS if cm.startswith(m))
-        for m in TUNE_TOGGLE_UI_FAMILIES
-    )
-    if outdated and not _restore_from_backup(TOGGLESUI, "toggles.py"):
-        return None
-    if outdated:
-        with open(TOGGLESUI) as f:
-            txt = f.read()
-    return txt
+    if not any(m in txt for m in TUNE_TOGGLE_UI_FAMILIES):
+        return
+    _restore_from_backup(TOGGLESUI, "toggles.py")
 
 
-def patch_tune_toggles_ui():
-    """Add dynamic turn-in + lane-change smoothing as the first toggles in TogglesLayoutMici."""
-    if not os.path.exists(TOGGLESUI):
-        print(f"  WARNING: {TOGGLESUI} not found -- tune toggles UI NOT applied (not a mici device?)")
+def ensure_carcontroller_stock():
+    """Remove dynamic turn-in patch if present (feature removed)."""
+    if not os.path.exists(CARCON):
         return
-    remove_tune_toggles_from_developer()
-    txt = _togglesui_load_for_upgrade()
-    if txt is None:
+    with open(CARCON) as f:
+        txt = f.read()
+    if "DELTA-UP" not in txt and "DYNAMIC-TURN-IN" not in txt:
         return
-    if all(m in txt for m in TUNE_TOGGLE_UI_MARKERS):
-        print("  [toggles.py] tune toggles already present (no change)")
+    if not os.path.exists(CARCON + BAK):
+        print("  [carcontroller.py] dynamic turn-in found but no backup -- restore by hand (see CLAUDE.md)")
         return
-    import_anchor = "from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMultiParamToggle\n"
-    import_with_toggle = "from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMultiParamToggle, BigToggle\n"
-    make_anchor = '    self._personality_toggle = BigMultiParamToggle("driving personality", "LongitudinalPersonality", ["aggressive", "standard", "relaxed"])\n'
-    list_anchor = "    self._scroller.add_widgets([\n      self._personality_toggle,\n"
-    if make_anchor not in txt or list_anchor not in txt:
-        print("  [toggles.py] anchor not found -- tune toggles UI NOT applied (upstream refactor? see CLAUDE.md)")
-        return
-    backup(TOGGLESUI)
-    if import_with_toggle not in txt and import_anchor in txt:
-        txt = txt.replace(import_anchor, import_with_toggle, 1)
-    elif "BigToggle" not in txt:
-        print("  [toggles.py] BigToggle import anchor not found -- tune toggles UI NOT applied (upstream refactor? see CLAUDE.md)")
-        return
-    make = (
-        f'    try: _dtiv = open("{DYNAMIC_TURN_IN_FILE}").read().strip()\n'
-        f'    except Exception: _dtiv = "on"\n'
-        f'    self._dynamic_turn_in_toggle = BigToggle("Dynamic Turn-in Rate", initial_state=_dtiv != "off",  # DYNAMIC-TURN-IN-UI v2\n'
-        f'                                              toggle_callback=lambda on: open("{DYNAMIC_TURN_IN_FILE}", "w").write("on" if on else "off"))\n'
-        f'    try: _lsv = open("{LC_SMOOTH_FILE}").read().strip()\n'
-        f'    except Exception: _lsv = "on"\n'
-        f'    self._lane_smooth_toggle = BigToggle("lane change smoothing", initial_state=_lsv != "off",  # LC-SMOOTH-UI v5\n'
-        f'                                         toggle_callback=lambda on: open("{LC_SMOOTH_FILE}", "w").write("on" if on else "off"))\n'
-    )
-    txt = txt.replace(make_anchor, make + make_anchor, 1)
-    txt = txt.replace(
-        list_anchor,
-        "    self._scroller.add_widgets([\n"
-        "      self._dynamic_turn_in_toggle,\n"
-        "      self._lane_smooth_toggle,\n"
-        "      self._personality_toggle,\n",
-        1,
-    )
-    with open(TOGGLESUI, "w") as f:
+    with open(CARCON + BAK) as f:
+        txt = f.read()
+    with open(CARCON, "w") as f:
         f.write(txt)
-    print("  [toggles.py] dynamic turn-in + lane-change smoothing toggles added (first in list)")
+    print("  [carcontroller.py] dynamic turn-in removed -- restored stock from backup")
 
 
 def patch_kp_damp_baked():
@@ -375,54 +306,6 @@ def patch_kp_damp_baked():
     print(f"  [latcontrol_torque.py] KP damping baked into INTERP_SPEEDS/KP_INTERP ({KP_DAMP_MARKER})")
 
 
-def patch_dynamic_turn_in_carcontroller():
-    """Speed-interpolated STEER_DELTA_UP in carcontroller (see DYNAMIC_TURN_IN_* constants).
-    Re-reads the toggle file and CS.vEgo every 50 frames. ON = interp [6,5,4,3] on the KP grid,
-    highway clamp 2; OFF = flat 3. Idempotent via versioned marker; older DELTA-UP injections
-    auto-upgrade by restoring the .orig-tune backup."""
-    if not os.path.exists(CARCON):
-        print(f"  WARNING: {CARCON} not found -- dynamic turn-in (carcontroller) NOT applied")
-        return
-    with open(CARCON) as f:
-        txt = f.read()
-    marker = f"DYNAMIC-TURN-IN {DYNAMIC_TURN_IN_VERSION}"
-    if marker in txt:
-        print(f"  [carcontroller.py] dynamic turn-in {DYNAMIC_TURN_IN_VERSION} already present (no change)")
-        return
-    if "DELTA-UP" in txt or "DYNAMIC-TURN-IN" in txt:
-        if not os.path.exists(CARCON + BAK):
-            print("  [carcontroller.py] old turn-in patch found but no backup to restore -- upgrade by hand (see CLAUDE.md)")
-            return
-        with open(CARCON + BAK) as f:
-            txt = f.read()
-        print(f"  [carcontroller.py] old turn-in patch found -- restored stock from backup, upgrading to {DYNAMIC_TURN_IN_VERSION}")
-    upd_anchor = "    new_torque = int(round(actuators.torque * self.params.STEER_MAX))\n"
-    if txt.count(upd_anchor) != 1:
-        print("  [carcontroller.py] anchor not found -- dynamic turn-in NOT applied (upstream refactor? see CLAUDE.md)")
-        return
-    backup(CARCON)
-    block = (
-        "    if self.frame % 50 == 0:  # DYNAMIC-TURN-IN " + DYNAMIC_TURN_IN_VERSION + ": speed-interpolated STEER_DELTA_UP (niro-tune, removable)\n"
-        "      _dti_on = True  # absent file = ON (default)\n"
-        "      try:\n"
-        "        with open(\"" + DYNAMIC_TURN_IN_FILE + "\") as _f:\n"
-        "          _dti_on = _f.read().strip() != \"off\"\n"
-        "      except OSError:\n"
-        "        pass\n"
-        "      if _dti_on:\n"
-        "        if CS.vEgo >= 30.0:\n"
-        "          self.params.STEER_DELTA_UP = " + str(DYNAMIC_TURN_IN_HIGHWAY) + "\n"
-        "        else:\n"
-        "          self.params.STEER_DELTA_UP = int(round(float(np.interp(CS.vEgo, " + DYNAMIC_TURN_IN_GRID + ", " + DYNAMIC_TURN_IN_RATES + "))))\n"
-        "      else:\n"
-        "        self.params.STEER_DELTA_UP = " + str(DYNAMIC_TURN_IN_OFF) + "\n"
-    )
-    txt = txt.replace(upd_anchor, block + upd_anchor, 1)
-    with open(CARCON, "w") as f:
-        f.write(txt)
-    print(f"  [carcontroller.py] dynamic turn-in {DYNAMIC_TURN_IN_VERSION} added (ON by default, grid {DYNAMIC_TURN_IN_RATES} -> highway {DYNAMIC_TURN_IN_HIGHWAY})")
-
-
 def main():
     for p in (VALUES, SAFETY):
         if not os.path.exists(p):
@@ -457,7 +340,7 @@ def main():
         r"^\s*\};",
         [(r"(\.max_torque\s*=\s*)\d+", rf"\g<1>{MAX_TORQUE}"),
          (r"(\.max_rate_up\s*=\s*)\d+", rf"\g<1>{MAX_RATE_UP}"),
-         (r"(\.max_rate_down\s*=\s*)\d+", rf"\g<1>{MAX_RATE_DOWN}"),   # ceiling for the unwind toggle
+         (r"(\.max_rate_down\s*=\s*)\d+", rf"\g<1>{MAX_RATE_DOWN}"),
          (r"(\.max_rt_delta\s*=\s*)\d+", rf"\g<1>{MAX_RT_DELTA}")],
         "hyundai_canfd.h",
     )
@@ -471,28 +354,24 @@ def main():
     # mid-speed KP damping (baked into latcontrol_torque INTERP_SPEEDS/KP_INTERP)
     patch_kp_damp_baked()
 
-    # lane-change jerk smoothing + tune toggles in mici Toggles menu (ON by default)
+    # lane-change jerk smoothing (baked) + strip removed tune toggles
     patch_lane_smooth_controlsd()
-
-    # EXPERIMENTAL: speed-interpolated STEER_DELTA_UP "Dynamic Turn-in Rate" (ON by default)
-    patch_dynamic_turn_in_carcontroller()
-    patch_tune_toggles_ui()
+    ensure_carcontroller_stock()
+    remove_tune_toggles_from_developer()
+    remove_tune_toggles_ui()
 
     apply_personal_patches()
 
-    # sanity: panda limits must equal (torque, rate-down) or ceil (rate-up) the openpilot side,
-    # or the panda rejects steering and the car faults
-    if (STEER_MAX, STEER_DELTA_DOWN) != (MAX_TORQUE, MAX_RATE_DOWN):
-        sys.exit("ERROR: openpilot and panda torque/rate-down limits disagree -- panda would fault. Fix constants.")
-    if MAX_RATE_UP < 6:
-        sys.exit("ERROR: panda max_rate_up must cover the max dynamic turn-in rate (6) -- panda would fault. Fix constants.")
+    # sanity: panda limits must equal (torque, rate-up, rate-down) or the panda rejects steering
+    if (STEER_MAX, STEER_DELTA_UP, STEER_DELTA_DOWN) != (MAX_TORQUE, MAX_RATE_UP, MAX_RATE_DOWN):
+        sys.exit("ERROR: openpilot and panda steering limits disagree -- panda would fault. Fix constants.")
     if MAX_RT_DELTA < MAX_RATE_UP * 25 * 1.25:
-        sys.exit("ERROR: max_rt_delta too small for the largest selectable rate over the 250ms RT window. Fix constants.")
+        sys.exit("ERROR: max_rt_delta too small for rate_up over the 250ms RT window. Fix constants.")
     # sanity: openpilot must yield to the driver no later than the panda expects (panda ceiling = 250)
     if STEER_DRIVER_ALLOWANCE > 250:
         sys.exit("ERROR: STEER_DRIVER_ALLOWANCE above the panda's driver_torque_allowance (250) -- panda would block steering.")
-    msg = ("OK: patched (torque 409, delta 3(dynamic turn-in)/4, driver allowance 100, seed, "
-           "KP damping baked, LC smoothing [ON by default], dynamic turn-in [ON by default]).")
+    msg = ("OK: patched (torque 409, delta 3/4, driver allowance 100, seed, "
+           "KP damping baked, LC smoothing baked).")
     print(msg)
 
 

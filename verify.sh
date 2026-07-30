@@ -26,10 +26,10 @@ dev "grep -hs 'connected, version' /data/log/swaglog.* 2>/dev/null | grep -o 'si
 
 echo -n "lateral damping (baked kp 2.0/1.4/1.1/0.7):  "
 dev "grep -q 'KP-DAMP-BAKED' $OP/selfdrive/controls/lib/latcontrol_torque.py && echo 'baked in latcontrol_torque.py' || echo 'NOT baked / outdated'"
-echo -n "lane-change smoothing (on=strong 0.30/6.0s):    "
-dev "if grep -q 'LC-SMOOTH v2' $OP/selfdrive/controls/controlsd.py; then echo -n 'patch present, state='; cat /data/lane_smooth 2>/dev/null || echo -n 'on (default)'; echo ' (ui toggle: '\$(grep -q 'LC-SMOOTH-UI v5' $OP/selfdrive/ui/mici/layouts/settings/toggles.py && echo present || echo MISSING)')'; else echo 'not installed / outdated version'; fi"
-echo -n "dynamic turn-in (on=6..2 by speed):           "
-dev "if grep -q 'DYNAMIC-TURN-IN v1' $OP/opendbc_repo/opendbc/car/hyundai/carcontroller.py; then echo -n 'patch present, state='; cat /data/dynamic_turn_in 2>/dev/null || echo -n 'on (default)'; echo ' (ui toggle: '\$(grep -q 'DYNAMIC-TURN-IN-UI v2' $OP/selfdrive/ui/mici/layouts/settings/toggles.py && echo present || echo MISSING)')'; else echo 'not installed / outdated version'; fi"
+echo -n "lane-change smoothing (baked 0.30/6.0s):       "
+dev "grep -q 'LC-SMOOTH-BAKED' $OP/selfdrive/controls/controlsd.py && echo 'baked in controlsd.py' || echo 'NOT baked / outdated'"
+echo -n "dynamic turn-in:                               "
+dev "grep -qE 'DYNAMIC-TURN-IN|DELTA-UP' $OP/opendbc_repo/opendbc/car/hyundai/carcontroller.py && echo 'REMOVE: old patch still present' || echo 'removed (stock carcontroller)'"
 
 echo -n "persistence: overlay swap pending?              "
 dev "test -f $OP/.overlay_init && echo 'RISK: .overlay_init present' || echo 'safe (.overlay_init absent)'"

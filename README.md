@@ -95,9 +95,9 @@ The self-tune **seed** in `override.toml` is also set to **latAccel 3.10 / frict
 | Change | Stock → Tune | Effect |
 |---|---|---|
 | **`STEER_MAX`** | 270 → **409** | ~50% higher max steering torque. Stronger turn-in and curve holding; may saturate in very tight turns. |
-| **`STEER_DELTA_UP`** | 2 → **3** (base) | Faster ramp into steering. Snappier when dynamic turn-in is off. |
+| **`STEER_DELTA_UP`** | 2 → **3** | Faster ramp into steering. |
 | **`STEER_DELTA_DOWN`** | 3 → **4** | Faster ramp out of steering on turn exit. |
-| **Panda limits** | matched to above | `max_torque 409`, `max_rate_up 8` (ceiling), `max_rate_down 4`, `max_rt_delta 280`. Mismatch causes panda rejection / faults. |
+| **Panda limits** | matched to above | `max_torque 409`, `max_rate_up 3`, `max_rate_down 4`, `max_rt_delta 100`. Mismatch causes panda rejection / faults. |
 
 ### Driver takeover feel (openpilot only — no panda reflash)
 
@@ -111,19 +111,11 @@ The self-tune **seed** in `override.toml` is also set to **latAccel 3.10 / frict
 |---|---|
 | **`latcontrol_torque.py`** KP tail | At 36–108 km/h, proportional gain reduced (**2.0 → 1.4 → 1.1 → 0.7**). Cuts city-speed stick-slip oscillation. Requires torque controller **v1.0**. |
 
-### Dynamic turn-in rate (toggle, ON by default)
+### Lane-change smoothing (always on)
 
 | Change | Effect |
 |---|---|
-| **`carcontroller.py`** | When ON: `STEER_DELTA_UP` follows **[6,5,4,3]** by speed, clamp **2** at highway speeds. When OFF: flat **3**. |
-| **UI** | Settings → **Toggles** → *Dynamic Turn-in Rate* (first item). No panda reflash when toggling. |
-
-### Lane-change smoothing (toggle, ON by default)
-
-| Change | Effect |
-|---|---|
-| **`controlsd.py`** | Caps lateral **jerk** during lane-change start/finish (30% of ISO limit initially, ramps to full over 6 s). Reduces high-speed lane-change overshoot. |
-| **UI** | Settings → **Toggles** → *lane change smoothing* (second item). Accel ceiling untouched. |
+| **`controlsd.py`** | Caps lateral **jerk** during lane-change start/finish (30% of ISO limit initially, ramps to full over 6 s). Reduces high-speed lane-change overshoot. Accel ceiling untouched. |
 
 ### What this does **not** change
 
@@ -174,7 +166,7 @@ Edit constants at the top of `scripts/patch_opendbc.py`, then `./apply.sh --rebo
 
 Keep matched: `STEER_MAX` == `MAX_TORQUE`, `STEER_DELTA_DOWN` == `MAX_RATE_DOWN`, `MAX_RATE_UP` ≥ 6, `STEER_DRIVER_ALLOWANCE` ≤ 250.
 
-Changing panda-side values changes the firmware signature (`af06f44e3e83b969` for the current tune) and triggers a reflash on reboot.
+Changing panda-side values changes the firmware signature and triggers a reflash on reboot.
 
 ---
 
