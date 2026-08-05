@@ -115,7 +115,7 @@ The self-tune **seed** in `override.toml` is also set to **latAccel 3.10 / frict
 
 | Change | Effect |
 |---|---|
-| **`controlsd.py`** | Caps lateral **jerk** during lane-change start/finish (30% of ISO limit initially, ramps to full over 6 s). Reduces high-speed lane-change overshoot. Accel ceiling untouched. |
+| **`controlsd.py`** | Caps lateral **jerk** during lane changes: **12%** of ISO initially, smoothstep-eased to full over **8 s** (S-curve start). Softens high-speed LC initiation vs the older linear 30%/6s bake. Accel ceiling untouched. |
 
 ### What this does **not** change
 

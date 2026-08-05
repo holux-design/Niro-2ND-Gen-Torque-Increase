@@ -26,7 +26,7 @@ a third seeds the self-tuner; lateral refinements are baked separately:
 | openpilot `CarControllerParams`, CAN-FD branch | `opendbc_repo/opendbc/car/hyundai/values.py` | `STEER_MAX=409`, `STEER_DELTA_UP=3`, `STEER_DELTA_DOWN=4`, `STEER_DRIVER_ALLOWANCE=100`, `STEER_THRESHOLD=100` |
 | panda safety `HYUNDAI_CANFD_STEERING_LIMITS` | `opendbc_repo/opendbc/safety/modes/hyundai_canfd.h` | `max_torque=409`, `max_rate_up=3`, `max_rate_down=4`, `max_rt_delta=100` |
 | baked mid-speed KP damping | `selfdrive/controls/lib/latcontrol_torque.py` | `INTERP_SPEEDS` tail +20 m/s; `KP_INTERP` tail **[2.0, 1.4, 1.1, 0.7]** @ [36,54,72,108] km/h (`KP-DAMP-BAKED`) |
-| baked lane-change jerk smoothing | `selfdrive/controls/controlsd.py` | factor 0.30 → 1.0 over 6.0 s during lane changes (`LC-SMOOTH-BAKED`) |
+| baked lane-change jerk smoothing | `selfdrive/controls/controlsd.py` | factor **0.12→1.0 over 8.0 s** with **smoothstep S-ease** during lane changes (`LC-SMOOTH-BAKED`) |
 | self-tune seed for `KIA_NIRO_EV_2ND_GEN` | `opendbc_repo/opendbc/car/torque_data/override.toml` | `[2.05, 2.5, 0.14]` → `[3.10, 2.5, 0.10]` |
 
 Panda limits stay exactly matched to openpilot (409 / 3 / 4).
@@ -51,8 +51,7 @@ into `INTERP_SPEEDS`/`KP_INTERP` (`KP-DAMP-BAKED`). Requires torque controller *
 (`EnforceTorqueControl=1` + `TorqueControlTune=1.0` via `restore_settings.sh`).
 
 ## Lane-change jerk smoothing (baked in)
-Caps desired-curvature **rate** during lane changes: factor 0.30 → 1.0 over 6.0 s (`LC-SMOOTH-BAKED`).
-Always on; no toggle.
+Caps desired-curvature **rate** during lane changes: factor **0.12 → 1.0 over 8.0 s** with **smoothstep** ease-in on the rate cap (`LC-SMOOTH-BAKED`, S-ease). Softens the Z-shaped / front-loaded start of the older linear 0.30/6s bake. Always on; no toggle.
 
 ## Settings persistence
 `restore_settings.sh` writes the curated `settings/params-backup.json`:

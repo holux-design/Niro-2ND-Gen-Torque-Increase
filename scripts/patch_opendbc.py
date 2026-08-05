@@ -46,15 +46,19 @@ SEED_PLATFORM         = "KIA_NIRO_EV_2ND_GEN"
 SEED_LAT_ACCEL_FACTOR = 3.10
 SEED_FRICTION         = 0.10
 
-# Lane-change jerk smoothing (SETTLED 2026-07-16, baked 2026-07-22: always on).
+# Lane-change jerk smoothing (SETTLED 2026-07-16, baked 2026-07-22; S-ease 2026-08-05).
 # The model's lane-change plan demands lateral jerk up to the ISO limit (5.0 m/s^3 = 6.6 raw
 # torque/frame), but the torque slew delivers only 3-4/frame -> 0.5s pinned lag -> windup ->
 # overshoot ("released abruptly, then catches itself", ping-pong; confirmed in rlogs 2026-07-09).
 # Fix: while a lane change is active, pre-clamp the desired-curvature RATE to a fraction of the
-# ISO jerk limit, ramping back to 1.0 over T seconds (tightest at initiation, Star Pilot-style).
+# ISO jerk limit. v1 used linear f0=0.30→1 over 6s (still Z-shaped / front-loaded at start;
+# confirmed in highway rlogs 2026-08-05). v2: f0=0.12→1 over 8s with smoothstep ease-in so
+# the rate cap itself is an S-curve (gentle initiation, still catches the plan mid-maneuver).
 # Jerk-only: the lateral-ACCEL ceiling is untouched, so curve-holding can never be starved.
 LC_SMOOTH_MARKER = "LC-SMOOTH-BAKED"
-LC_SMOOTH_PARAMS = "(0.30, 6.0)"  # (initial factor f0, ramp seconds T)
+LC_SMOOTH_PARAMS = "(0.12, 8.0)"  # (initial factor f0, ramp seconds T)
+LC_SMOOTH_SHAPE = "S-ease"       # smoothstep on the rate-cap factor
+LC_SMOOTH_SIGNATURE = f"{LC_SMOOTH_PARAMS}; {LC_SMOOTH_SHAPE}"
 
 # SETTLED 2026-07-21: mid-speed KP damping baked into INTERP_SPEEDS/KP_INTERP (no toggle).
 # Diagnosed 2026-07-14 from rlogs: ~2 Hz stick-slip limit cycle at city speeds from high KP +
@@ -73,11 +77,26 @@ SAFETY = os.path.join(ROOT, "opendbc_repo/opendbc/safety/modes/hyundai_canfd.h")
 TORQUE_DIR = os.path.join(ROOT, "opendbc_repo/opendbc/car/torque_data")
 OVERRIDE = os.path.join(TORQUE_DIR, "override.toml")
 PARAMS_TOML = os.path.join(TORQUE_DIR, "params.toml")
-CONTROLSD = os.path.join(ROOT, "selfdrive/controls/controlsd.py")            # main tree
-LATCTRL = os.path.join(ROOT, "selfdrive/controls/lib/latcontrol_torque.py")  # main tree
-DEVUI = os.path.join(ROOT, "selfdrive/ui/mici/layouts/settings/developer.py")  # main tree (mici UI)
-TOGGLESUI = os.path.join(ROOT, "selfdrive/ui/mici/layouts/settings/toggles.py")  # main tree (mici UI)
 BAK = ".orig-tune"
+
+
+def _pkg_root(root):
+    """Resolve the openpilot Python package root.
+
+    Newer sunnypilot installs nest the package at <root>/openpilot/; older ones
+    keep selfdrive/ directly under <root>.
+    """
+    nested = os.path.join(root, "openpilot")
+    if os.path.isdir(os.path.join(nested, "selfdrive")):
+        return nested
+    return root
+
+
+PKG = _pkg_root(ROOT)
+CONTROLSD = os.path.join(PKG, "selfdrive/controls/controlsd.py")
+LATCTRL = os.path.join(PKG, "selfdrive/controls/lib/latcontrol_torque.py")
+DEVUI = os.path.join(PKG, "selfdrive/ui/mici/layouts/settings/developer.py")
+TOGGLESUI = os.path.join(PKG, "selfdrive/ui/mici/layouts/settings/toggles.py")
 
 
 def backup(path):
@@ -153,36 +172,11 @@ def apply_personal_patches():
     return True
 
 
-def patch_lane_smooth_controlsd():
-    """Bake lane-change jerk smoothing into controlsd (see LC_SMOOTH_* constants).
-    Pre-clamps the desired-curvature rate during lane changes, before the stock clip_curvature
-    call (which then runs unchanged -- the ISO accel ceiling is untouched). Always on.
-    Idempotent via LC_SMOOTH-BAKED marker; older LC-SMOOTH injections auto-upgrade via backup."""
-    if not os.path.exists(CONTROLSD):
-        print(f"  WARNING: {CONTROLSD} not found -- lane-change smoothing NOT applied")
-        return
-    with open(CONTROLSD) as f:
-        txt = f.read()
-    if LC_SMOOTH_MARKER in txt:
-        print(f"  [controlsd.py] lane-change smoothing already baked ({LC_SMOOTH_MARKER}, no change)")
-        return
-    if "LC-SMOOTH" in txt:
-        if not os.path.exists(CONTROLSD + BAK):
-            print("  [controlsd.py] old LC-SMOOTH found but no backup to restore -- upgrade by hand (see CLAUDE.md)")
-            return
-        with open(CONTROLSD + BAK) as f:
-            txt = f.read()
-        print(f"  [controlsd.py] old LC-SMOOTH removed -- restored stock from backup, baking {LC_SMOOTH_MARKER}")
-    imp_anchor = "from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature\n"
-    clip_anchor = "    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)\n"
-    if imp_anchor not in txt or txt.count(clip_anchor) != 1:
-        print("  [controlsd.py] anchor not found -- lane-change smoothing NOT applied (upstream refactor? see CLAUDE.md)")
-        return
-    backup(CONTROLSD)
-    txt = txt.replace(imp_anchor,
-                      "from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, MAX_LATERAL_JERK  # LC-SMOOTH import\n", 1)
-    block = (
-        "    # " + LC_SMOOTH_MARKER + ": lane-change jerk smoothing (always on, " + LC_SMOOTH_PARAMS + "; niro-tune, removable)\n"
+def _lc_smooth_block():
+    """Return the controlsd injection block (ends just before clip_curvature)."""
+    return (
+        "    # " + LC_SMOOTH_MARKER + ": lane-change jerk smoothing (always on, "
+        + LC_SMOOTH_SIGNATURE + "; niro-tune, removable)\n"
         "    if not hasattr(self, \"_lcs\"):\n"
         "      self._lcs = {\"active\": False, \"elapsed\": 0.0, \"prev_in_lc\": False}\n"
         "    _lcs = self._lcs\n"
@@ -195,17 +189,70 @@ def patch_lane_smooth_controlsd():
         "      _lcs[\"elapsed\"] = min(_lcs[\"elapsed\"] + DT_CTRL, _tt)\n"
         "      if _lcs[\"elapsed\"] >= _tt and not _lcs_in_lc:\n"
         "        _lcs[\"active\"] = False\n"
-        "      _factor = _f0 + (1.0 - _f0) * (_lcs[\"elapsed\"] / _tt)\n"
+        "      _u = _lcs[\"elapsed\"] / _tt\n"
+        "      _ease = _u * _u * (3.0 - 2.0 * _u)  # smoothstep " + LC_SMOOTH_SHAPE + "\n"
+        "      _factor = _f0 + (1.0 - _f0) * _ease\n"
         "      if _lcs[\"active\"] and _factor < 1.0:\n"
         "        _rate = (MAX_LATERAL_JERK * _factor) / (max(CS.vEgo, 1.0) ** 2) * DT_CTRL\n"
         "        new_desired_curvature = min(max(new_desired_curvature, self.desired_curvature - _rate),\n"
         "                                    self.desired_curvature + _rate)\n"
         "    _lcs[\"prev_in_lc\"] = _lcs_in_lc\n"
     )
-    txt = txt.replace(clip_anchor, block + clip_anchor, 1)
+
+
+def patch_lane_smooth_controlsd():
+    """Bake lane-change jerk smoothing into controlsd (see LC_SMOOTH_* constants).
+    Pre-clamps the desired-curvature rate during lane changes, before the stock clip_curvature
+    call (which then runs unchanged -- the ISO accel ceiling is untouched). Always on.
+    Idempotent via signature check; older LC-SMOOTH / v1 linear bake auto-upgrades."""
+    if not os.path.exists(CONTROLSD):
+        print(f"  WARNING: {CONTROLSD} not found -- lane-change smoothing NOT applied")
+        return
+    with open(CONTROLSD) as f:
+        txt = f.read()
+    if LC_SMOOTH_MARKER in txt and LC_SMOOTH_SIGNATURE in txt and "_ease =" in txt:
+        print(f"  [controlsd.py] lane-change smoothing already baked ({LC_SMOOTH_SIGNATURE}, no change)")
+        return
+
+    # Strip any prior LC-SMOOTH injection (v1 linear or incomplete) back to stock, then bake.
+    if "LC-SMOOTH" in txt:
+        if os.path.exists(CONTROLSD + BAK):
+            with open(CONTROLSD + BAK) as f:
+                txt = f.read()
+            print(f"  [controlsd.py] prior LC-SMOOTH removed -- restored stock from backup, baking {LC_SMOOTH_SIGNATURE}")
+        else:
+            # In-place: drop from marker/comment through prev_in_lc assignment
+            txt2, n = re.subn(
+                r"    # LC-SMOOTH.*?\n(?:.*\n)*?    _lcs\[\"prev_in_lc\"\] = _lcs_in_lc\n",
+                "",
+                txt,
+                count=1,
+            )
+            if n:
+                txt = txt2
+                # also undo import annotate if present
+                txt = txt.replace(
+                    "from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, MAX_LATERAL_JERK  # LC-SMOOTH import\n",
+                    "from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature\n",
+                    1,
+                )
+                print(f"  [controlsd.py] prior LC-SMOOTH stripped in-place, baking {LC_SMOOTH_SIGNATURE}")
+            else:
+                print("  [controlsd.py] old LC-SMOOTH found but could not strip -- upgrade by hand (see CLAUDE.md)")
+                return
+
+    imp_anchor = "from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature\n"
+    clip_anchor = "    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)\n"
+    if imp_anchor not in txt or txt.count(clip_anchor) != 1:
+        print("  [controlsd.py] anchor not found -- lane-change smoothing NOT applied (upstream refactor? see CLAUDE.md)")
+        return
+    backup(CONTROLSD)
+    txt = txt.replace(imp_anchor,
+                      "from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, MAX_LATERAL_JERK  # LC-SMOOTH import\n", 1)
+    txt = txt.replace(clip_anchor, _lc_smooth_block() + clip_anchor, 1)
     with open(CONTROLSD, "w") as f:
         f.write(txt)
-    print(f"  [controlsd.py] lane-change jerk smoothing baked ({LC_SMOOTH_MARKER}, {LC_SMOOTH_PARAMS})")
+    print(f"  [controlsd.py] lane-change jerk smoothing baked ({LC_SMOOTH_SIGNATURE})")
 
 
 TUNE_TOGGLE_UI_FAMILIES = ("LC-SMOOTH-UI", "KP-DAMP-UI", "DELTA-UP-UI", "DYNAMIC-TURN-IN-UI")

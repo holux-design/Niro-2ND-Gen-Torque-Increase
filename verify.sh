@@ -24,10 +24,16 @@ dev "cd $OP && PYTHONPATH=$PYPATH $VENV/bin/python3 -c \"from panda import Panda
 echo -n "panda RUNNING firmware (live, from swaglog):     "
 dev "grep -hs 'connected, version' /data/log/swaglog.* 2>/dev/null | grep -o 'signature [0-9a-f]*, expected [0-9a-f]*' | tail -1" || echo "(no line yet)"
 
+# Newer sunnypilot nests the Python package under openpilot/; older keeps selfdrive at root.
+PKG="$OP"
+if [ "$(dev "test -d $OP/openpilot/selfdrive && echo yes || echo no" | tr -d '[:space:]')" = "yes" ]; then
+  PKG="$OP/openpilot"
+fi
+
 echo -n "lateral damping (baked kp 2.0/1.4/1.1/0.7):  "
-dev "grep -q 'KP-DAMP-BAKED' $OP/selfdrive/controls/lib/latcontrol_torque.py && echo 'baked in latcontrol_torque.py' || echo 'NOT baked / outdated'"
-echo -n "lane-change smoothing (baked 0.30/6.0s):       "
-dev "grep -q 'LC-SMOOTH-BAKED' $OP/selfdrive/controls/controlsd.py && echo 'baked in controlsd.py' || echo 'NOT baked / outdated'"
+dev "grep -q 'KP-DAMP-BAKED' $PKG/selfdrive/controls/lib/latcontrol_torque.py && echo 'baked in latcontrol_torque.py' || echo 'NOT baked / outdated'"
+echo -n "lane-change smoothing (baked 0.12/8.0s S-ease): "
+dev "grep -q 'LC-SMOOTH-BAKED' $PKG/selfdrive/controls/controlsd.py && grep -q '(0.12, 8.0)' $PKG/selfdrive/controls/controlsd.py && grep -q 'S-ease' $PKG/selfdrive/controls/controlsd.py && echo 'baked in controlsd.py (S-ease)' || echo 'NOT baked / outdated'"
 echo -n "dynamic turn-in:                               "
 dev "grep -qE 'DYNAMIC-TURN-IN|DELTA-UP' $OP/opendbc_repo/opendbc/car/hyundai/carcontroller.py && echo 'REMOVE: old patch still present' || echo 'removed (stock carcontroller)'"
 

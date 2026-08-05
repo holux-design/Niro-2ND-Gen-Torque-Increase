@@ -41,12 +41,17 @@ if [ -f "$PERSONAL" ]; then
 fi
 
 say "2b. static verification of patched python (BEFORE reboot -- a bad UI file = stuck comma logo)"
-PYFILES="$OP/selfdrive/controls/controlsd.py \
-  $OP/selfdrive/controls/lib/latcontrol_torque.py \
-  $OP/selfdrive/ui/mici/layouts/settings/toggles.py \
+# Newer sunnypilot nests the Python package under openpilot/; older keeps selfdrive at root.
+PKG="$OP"
+dev "test -d $OP/openpilot/selfdrive" >/dev/null 2>&1 && PKG="$OP/openpilot"
+PYFILES="$PKG/selfdrive/controls/controlsd.py \
+  $PKG/selfdrive/controls/lib/latcontrol_torque.py \
   $OP/opendbc_repo/opendbc/car/hyundai/carcontroller.py"
+# toggles.py is optional (may not exist / may have moved)
+dev "test -f $PKG/selfdrive/ui/mici/layouts/settings/toggles.py" >/dev/null 2>&1 \
+  && PYFILES="$PYFILES $PKG/selfdrive/ui/mici/layouts/settings/toggles.py"
 if [ -f "$PERSONAL" ]; then
-  PYFILES="$PYFILES $OP/selfdrive/selfdrived/events.py $OP/selfdrive/monitoring/policy.py"
+  PYFILES="$PYFILES $PKG/selfdrive/selfdrived/events.py $PKG/selfdrive/monitoring/policy.py"
 fi
 dev "$VENV/bin/python3 -m py_compile $PYFILES && echo 'py_compile OK'"
 
