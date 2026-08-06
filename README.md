@@ -74,8 +74,8 @@ The repo ships a **minimal** `settings/params-backup.json` (safe to commit). It 
 | `EnforceTorqueControl` | ON | Torque controller **v1** (required for KP damping) |
 | `TorqueControlTune` | 1.0 | Selects v1.0 specifically |
 | `TorqueParamsOverrideEnabled` | ON | Enables manual latAccel / friction override |
-| `TorqueParamsOverrideLatAccelFactor` | **3.1** | Live steering gain at 409 torque scale |
-| `TorqueParamsOverrideFriction` | **0.1** | Live friction at 409 torque scale |
+| `TorqueParamsOverrideLatAccelFactor` | **4.0** | Live steering gain at 409 torque scale |
+| `TorqueParamsOverrideFriction` | **0.09** | Live friction at 409 torque scale |
 | `CustomTorqueParams` | ON | Enables custom torque param UI |
 | `LiveTorqueParamsToggle` | OFF | Self-tune off; manual values drive behavior |
 | **`DisableUpdates`** | **ON** | **Stops sunnypilot auto-updates that would overwrite this patch** |
@@ -84,7 +84,7 @@ The repo ships a **minimal** `settings/params-backup.json` (safe to commit). It 
 
 If you maintain a personal full snapshot, `./snapshot.sh` saves to `settings/params-backup.local.json` (gitignored). `./restore_settings.sh` prefers that file when present.
 
-The self-tune **seed** in `override.toml` is also set to **latAccel 3.10 / friction 0.10** by the patcher — used only if self-tune is re-enabled later.
+The self-tune **seed** in `override.toml` is also set to **latAccel 4.0 / friction 0.09** by the patcher — used only if self-tune is re-enabled later.
 
 ---
 
@@ -174,7 +174,7 @@ Changing panda-side values changes the firmware signature and triggers a reflash
 
 - **Not automatic** — re-run `apply.sh` after sunnypilot updates or overlay swaps wipe the patch.
 - **Updates disabled by default** after `restore_settings.sh` — intentional; see above.
-- **latAccel 3.1 / friction 0.1** were tuned on a 2023 Niro EV @ 409 scale — yours may differ slightly; adjust in sunnypilot torque settings if needed.
+- **latAccel 4.0 / friction 0.09** were tuned on a 2023 Niro EV @ 409 scale — yours may differ slightly; adjust in sunnypilot torque settings if needed.
 - **Driver monitoring remains enabled** — stay attentive; this tune does not disable safety nags.
 - Verified on **Kia Niro EV 2023**, **`KIA_NIRO_EV_2ND_GEN`**, sunnypilot **mici**.
 

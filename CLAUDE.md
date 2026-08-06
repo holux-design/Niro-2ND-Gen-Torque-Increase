@@ -9,7 +9,7 @@ This repo is NOT a fork. sunnypilot is installed normally; this re-applies a sma
 Device connected via USB, then from the repo root:
 ```bash
 ./apply.sh --reboot     # patch + rebuild panda + reboot
-./restore_settings.sh   # torque params (3.1/0.1/v1) + DisableUpdates
+./restore_settings.sh   # torque params (4.0/0.09/v1) + DisableUpdates
 ./verify.sh             # confirm it's live (run ~1-2 min after reboot)
 ```
 If `apply.sh` fails because sunnypilot refactored a file, apply the *intent* below by hand.
@@ -27,7 +27,7 @@ a third seeds the self-tuner; lateral refinements are baked separately:
 | panda safety `HYUNDAI_CANFD_STEERING_LIMITS` | `opendbc_repo/opendbc/safety/modes/hyundai_canfd.h` | `max_torque=409`, `max_rate_up=3`, `max_rate_down=4`, `max_rt_delta=100` |
 | baked mid-speed KP damping | `selfdrive/controls/lib/latcontrol_torque.py` | `INTERP_SPEEDS` tail +20 m/s; `KP_INTERP` tail **[2.0, 1.4, 1.1, 0.7]** @ [36,54,72,108] km/h (`KP-DAMP-BAKED`) |
 | baked lane-change jerk smoothing | `selfdrive/controls/controlsd.py` | factor **0.12→1.0 over 8.0 s** with **smoothstep S-ease** during lane changes (`LC-SMOOTH-BAKED`) |
-| self-tune seed for `KIA_NIRO_EV_2ND_GEN` | `opendbc_repo/opendbc/car/torque_data/override.toml` | `[2.05, 2.5, 0.14]` → `[3.10, 2.5, 0.10]` |
+| self-tune seed for `KIA_NIRO_EV_2ND_GEN` | `opendbc_repo/opendbc/car/torque_data/override.toml` | `[2.05, 2.5, 0.14]` → `[4.0, 2.5, 0.09]` |
 
 Panda limits stay exactly matched to openpilot (409 / 3 / 4).
 
@@ -40,8 +40,8 @@ an active steer request trips the EPS override check. Star Pilot's 100/100
 (github.com/firestar5683/StarPilot) makes openpilot yield at a light pull. **openpilot-side only** —
 panda's `driver_torque_allowance = 250` is a CEILING; never set openpilot allowance above 250.
 
-**Why the seed:** self-tune is OFF (`LiveTorqueParamsToggle=False`; manual override 3.1/0.1 drives live
-values). Seed **3.10 / 0.10** in `override.toml` only matters IF self-tune is re-enabled. Update
+**Why the seed:** self-tune is OFF (`LiveTorqueParamsToggle=False`; manual override 4.0/0.09 drives live
+values). Seed **4.0 / 0.09** in `override.toml` only matters IF self-tune is re-enabled. Update
 `SEED_*` in `patch_opendbc.py` if you re-tune and re-measure.
 
 ## Mid-speed KP damping (baked in)
@@ -55,7 +55,7 @@ Caps desired-curvature **rate** during lane changes: factor **0.12 → 1.0 over 
 
 ## Settings persistence
 `restore_settings.sh` writes the curated `settings/params-backup.json`:
-torque v1 + manual override **3.1 / 0.1** + **`DisableUpdates=1`**. Prefer
+torque v1 + manual override **4.0 / 0.09** + **`DisableUpdates=1`**. Prefer
 `settings/params-backup.local.json` if present (from `./snapshot.sh`, gitignored personal snapshot).
 
 Fresh-install order: `./apply.sh --reboot` → `./restore_settings.sh` → reboot.

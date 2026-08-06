@@ -38,13 +38,12 @@ STEER_DRIVER_ALLOWANCE = 100  # must be <= 250 (the panda ceiling)
 STEER_THRESHOLD        = 100  # steeringPressed detection cutoff; keep consistent with ALLOWANCE
 
 # Initial self-tune seed (opendbc/car/torque_data). Self-tune is OFF by default (the manual
-# TorqueParamsOverride = 3.10 drives the live value), so this seed is only used IF self-tune is
-# re-enabled -- set to 3.10 to match the manual override the user settled on. (For reference, with
-# STEER_MAX=409 the learner had converged to ~3.14 = 2.05 stock x 409/270.)
+# TorqueParamsOverride = 4.0 drives the live value), so this seed is only used IF self-tune is
+# re-enabled -- set to 4.0 / 0.09 to match the manual override settled in testdrive 2026-08-05.
 # Keep the middle column (MAX_LAT_ACCEL_MEASURED) untouched -- it's a physical property.
 SEED_PLATFORM         = "KIA_NIRO_EV_2ND_GEN"
-SEED_LAT_ACCEL_FACTOR = 3.10
-SEED_FRICTION         = 0.10
+SEED_LAT_ACCEL_FACTOR = 4.0
+SEED_FRICTION         = 0.09
 
 # Lane-change jerk smoothing (SETTLED 2026-07-16, baked 2026-07-22; S-ease 2026-08-05).
 # The model's lane-change plan demands lateral jerk up to the ISO limit (5.0 m/s^3 = 6.6 raw
