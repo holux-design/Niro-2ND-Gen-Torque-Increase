@@ -7,6 +7,9 @@ and re-running is a no-op:
   - opendbc/car/hyundai/values.py        STEER_MAX / STEER_DELTA_UP / STEER_DELTA_DOWN /
                                          STEER_DRIVER_ALLOWANCE / STEER_THRESHOLD  (CAN-FD branch)
   - opendbc/safety/modes/hyundai_canfd.h max_torque / max_rate_up / max_rate_down / max_rt_delta
+                                         (panda ceiling raised for experimental low-speed delta)
+  - opendbc/car/hyundai/carcontroller.py experimental low-speed STEER_DELTA (LS-DELTA)
+  - selfdrive/ui/mici/.../toggles.py     low-speed steer delta multitoggle (LS-DELTA-UI)
   - opendbc/car/torque_data/override.toml self-tune seed for KIA_NIRO_EV_2ND_GEN
   - selfdrive/controls/controlsd.py      baked lane-change jerk smoothing (always on)
   - selfdrive/controls/lib/latcontrol_torque.py  baked mid-speed KP damping (settled tail, no toggle)
@@ -20,12 +23,14 @@ import re, sys, os
 
 # --- desired values -----------------------------------------------------------
 STEER_MAX        = 409   # openpilot CarControllerParams (values.py, CAN-FD branch)
-STEER_DELTA_UP   = 3     # ramp-up rate (turn-in)
-STEER_DELTA_DOWN = 4     # ramp-down rate (turn-EXIT unwind); 4 = 3x409/270 rounded to achievable, tuned by feel
+STEER_DELTA_UP   = 3     # highway / "off" ramp-up (static baseline in values.py)
+STEER_DELTA_DOWN = 4     # highway / "off" ramp-down; 4 = 3x409/270 rounded to achievable, tuned by feel
 MAX_TORQUE       = 409   # panda safety struct (hyundai_canfd.h) -- must equal STEER_MAX
-MAX_RATE_UP      = 3     # panda rate-up -- must equal STEER_DELTA_UP
-MAX_RATE_DOWN    = 4     # panda rate-down -- must equal STEER_DELTA_DOWN
-MAX_RT_DELTA     = 100   # panda RT window; covers rate 3 over 250ms (3*25=75) with margin
+# Panda is a CEILING for the experimental low-speed delta peak (10/8). Openpilot requests
+# <= these every frame (3/4 on highway / off; up to 10/8 below 17 m/s when enabled).
+MAX_RATE_UP      = 10    # panda rate-up ceiling (Star Pilot peak)
+MAX_RATE_DOWN    = 8     # panda rate-down ceiling (matches peak option 10/8)
+MAX_RT_DELTA     = 375   # panda RT window; covers rate 10 over 250ms (10*25=250) with Star Pilot margin
 
 # Driver takeover feel (Star Pilot values; sunnypilot CAN-FD stock is 250/250).
 # ALLOWANCE = how much driver torque openpilot ignores before yielding (it fully yields at
@@ -67,6 +72,19 @@ LC_SMOOTH_SIGNATURE = f"{LC_SMOOTH_PARAMS}; {LC_SMOOTH_SHAPE}"
 KP_DAMP_MARKER      = "KP-DAMP-BAKED"
 KP_DAMP_SPEEDS      = "[1, 1.5, 2.0, 3.0, 5, 7.5, 10, 15, 20, 30]"
 KP_DAMP_KP          = "[250, 120, 65, 30, 11.5, 5.5, 2.0, 1.4, 1.1, 0.7]"
+
+# EXPERIMENTAL: low-speed STEER_DELTA (Star Pilot-style split; toggleable).
+# Below LS_DELTA_SPEED_MPS apply the selected low-speed pair; at/above always use the
+# static highway baseline (STEER_DELTA_UP/DOWN = 3/4). File-backed (/data/ls_steer_delta)
+# so mid-drive A/B works without a params_keys rebuild on prebuilt images.
+LS_DELTA_MARKER      = "LS-DELTA"
+LS_DELTA_UI_MARKER   = "LS-DELTA-UI"
+LS_DELTA_SPEED_MPS   = 17.0
+LS_DELTA_FILE        = "/data/ls_steer_delta"
+LS_DELTA_DEFAULT     = "default (3/4)"  # highway baseline always; also accepts legacy "off"
+LS_DELTA_OPTIONS     = (LS_DELTA_DEFAULT, "4/4", "6/6", "8/8", "10/8")
+LS_DELTA_PEAK_UP     = 10
+LS_DELTA_PEAK_DOWN   = 8
 # ------------------------------------------------------------------------------
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "/data/openpilot"
@@ -270,7 +288,7 @@ def _restore_from_backup(path, label):
 
 
 def remove_tune_toggles_from_developer():
-    """Strip tune toggles from developer settings (moved to toggles.py in v5/v2)."""
+    """Strip retired tune toggles from developer settings."""
     if not os.path.exists(DEVUI):
         return
     with open(DEVUI) as f:
@@ -282,7 +300,7 @@ def remove_tune_toggles_from_developer():
 
 
 def remove_tune_toggles_ui():
-    """Strip tune toggles from Toggles menu (features baked or removed)."""
+    """Strip retired tune toggles from Toggles menu (keep LS-DELTA-UI; re-applied after)."""
     if not os.path.exists(TOGGLESUI):
         return
     with open(TOGGLESUI) as f:
@@ -292,22 +310,165 @@ def remove_tune_toggles_ui():
     _restore_from_backup(TOGGLESUI, "toggles.py")
 
 
-def ensure_carcontroller_stock():
-    """Remove dynamic turn-in patch if present (feature removed)."""
+def _ls_delta_block():
+    """Inject before the per-frame steer torque apply: speed-split STEER_DELTA from file."""
+    opts = ", ".join(f'"{o}"' for o in LS_DELTA_OPTIONS if o != LS_DELTA_DEFAULT)
+    return (
+        f"    # {LS_DELTA_MARKER}: experimental low-speed STEER_DELTA "
+        f"(<{LS_DELTA_SPEED_MPS} m/s; file {LS_DELTA_FILE}; niro-tune, removable)\n"
+        "    if not hasattr(self, \"_lsd\"):\n"
+        f"      self._lsd = {{\"mode\": \"{LS_DELTA_DEFAULT}\", \"n\": 0,\n"
+        "                   \"base_up\": self.params.STEER_DELTA_UP,\n"
+        "                   \"base_dn\": self.params.STEER_DELTA_DOWN}\n"
+        "    _lsd = self._lsd\n"
+        "    _lsd[\"n\"] += 1\n"
+        "    if _lsd[\"n\"] % 500 == 1:\n"
+        "      try:\n"
+        f"        with open(\"{LS_DELTA_FILE}\") as _f:\n"
+        "          _lsd[\"mode\"] = _f.read().strip()\n"
+        "      except Exception:\n"
+        f"        _lsd[\"mode\"] = \"{LS_DELTA_DEFAULT}\"\n"
+        f"      if _lsd[\"mode\"] in (\"off\", \"\"):\n"  # legacy file value
+        f"        _lsd[\"mode\"] = \"{LS_DELTA_DEFAULT}\"\n"
+        "    _up, _dn = _lsd[\"base_up\"], _lsd[\"base_dn\"]\n"
+        f"    if CS.out.vEgo < {LS_DELTA_SPEED_MPS} and _lsd[\"mode\"] in ({opts}):\n"
+        "      try:\n"
+        "        _up, _dn = (int(x) for x in _lsd[\"mode\"].split(\"/\", 1))\n"
+        "      except ValueError:\n"
+        "        _up, _dn = _lsd[\"base_up\"], _lsd[\"base_dn\"]\n"
+        "    self.params.STEER_DELTA_UP = _up\n"
+        "    self.params.STEER_DELTA_DOWN = _dn\n"
+        "\n"
+    )
+
+
+def patch_ls_delta_carcontroller():
+    """Apply experimental low-speed STEER_DELTA. Strips retired DYNAMIC-TURN-IN / DELTA-UP first."""
     if not os.path.exists(CARCON):
+        print(f"  WARNING: {CARCON} not found -- low-speed delta NOT applied")
         return
     with open(CARCON) as f:
         txt = f.read()
-    if "DELTA-UP" not in txt and "DYNAMIC-TURN-IN" not in txt:
+
+    # Upgrade path: remove old dynamic turn-in / delta-up patches
+    if ("DYNAMIC-TURN-IN" in txt or "DELTA-UP" in txt) and LS_DELTA_MARKER not in txt:
+        if os.path.exists(CARCON + BAK):
+            with open(CARCON + BAK) as f:
+                txt = f.read()
+            print("  [carcontroller.py] old dynamic turn-in/DELTA-UP removed -- restored stock from backup")
+        else:
+            print("  [carcontroller.py] old dynamic turn-in found but no backup -- upgrade by hand (see CLAUDE.md)")
+            return
+
+    if LS_DELTA_MARKER in txt:
+        # Re-apply if option list / speed threshold / default label drifted
+        signature = f"<{LS_DELTA_SPEED_MPS} m/s; file {LS_DELTA_FILE}"
+        if (signature in txt and "10/8" in txt and "4/4" in txt
+                and f'"{LS_DELTA_DEFAULT}"' in txt):
+            print(f"  [carcontroller.py] low-speed delta already present ({LS_DELTA_MARKER}, no change)")
+            return
+        if os.path.exists(CARCON + BAK):
+            with open(CARCON + BAK) as f:
+                txt = f.read()
+            print(f"  [carcontroller.py] prior {LS_DELTA_MARKER} removed -- restoring stock, re-baking")
+        else:
+            txt2, n = re.subn(
+                rf"    # {LS_DELTA_MARKER}:.*?\n(?:.*\n)*?    self\.params\.STEER_DELTA_DOWN = _dn\n\n",
+                "",
+                txt,
+                count=1,
+            )
+            if not n:
+                print(f"  [carcontroller.py] prior {LS_DELTA_MARKER} could not strip -- upgrade by hand")
+                return
+            txt = txt2
+
+    anchor = "    # steering torque\n    new_torque = int(round(actuators.torque * self.params.STEER_MAX))\n"
+    if txt.count(anchor) != 1:
+        print("  [carcontroller.py] steer-torque anchor not found -- low-speed delta NOT applied (see CLAUDE.md)")
         return
-    if not os.path.exists(CARCON + BAK):
-        print("  [carcontroller.py] dynamic turn-in found but no backup -- restore by hand (see CLAUDE.md)")
-        return
-    with open(CARCON + BAK) as f:
-        txt = f.read()
+    backup(CARCON)
+    txt = txt.replace(anchor, _ls_delta_block() + anchor, 1)
     with open(CARCON, "w") as f:
         f.write(txt)
-    print("  [carcontroller.py] dynamic turn-in removed -- restored stock from backup")
+    print(f"  [carcontroller.py] low-speed STEER_DELTA injected ({LS_DELTA_MARKER}, "
+          f"options {', '.join(LS_DELTA_OPTIONS)}; highway {STEER_DELTA_UP}/{STEER_DELTA_DOWN})")
+
+
+def patch_ls_delta_ui():
+    """Add first-element BigMultiToggle in mici Toggles for low-speed STEER_DELTA."""
+    if not os.path.exists(TOGGLESUI):
+        print(f"  WARNING: {TOGGLESUI} not found -- low-speed delta UI NOT applied (not a mici device?)")
+        return
+    with open(TOGGLESUI) as f:
+        txt = f.read()
+
+    opts_lit = "[" + ", ".join(f'"{o}"' for o in LS_DELTA_OPTIONS) + "]"
+    want_sig = f'{LS_DELTA_UI_MARKER}: experimental low-speed STEER_DELTA'
+    if LS_DELTA_UI_MARKER in txt and opts_lit in txt and LS_DELTA_FILE in txt:
+        print(f"  [toggles.py] low-speed delta toggle already present ({LS_DELTA_UI_MARKER}, no change)")
+        return
+
+    # Strip a prior LS-DELTA-UI (option list change) back to stock, then re-inject
+    if LS_DELTA_UI_MARKER in txt:
+        if os.path.exists(TOGGLESUI + BAK):
+            with open(TOGGLESUI + BAK) as f:
+                txt = f.read()
+            print(f"  [toggles.py] prior {LS_DELTA_UI_MARKER} removed -- restored stock, re-baking")
+        else:
+            print(f"  [toggles.py] prior {LS_DELTA_UI_MARKER} without backup -- upgrade by hand")
+            return
+
+    backup(TOGGLESUI)
+
+    # Ensure BigMultiToggle is imported (Param variant alone is not enough)
+    imp = "from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMultiParamToggle\n"
+    imp_new = ("from openpilot.selfdrive.ui.mici.widgets.button import "
+               "BigParamControl, BigMultiParamToggle, BigMultiToggle  # LS-DELTA-UI import\n")
+    if "BigMultiToggle" not in txt:
+        if imp not in txt:
+            print("  [toggles.py] button import anchor not found -- low-speed delta UI NOT applied")
+            return
+        txt = txt.replace(imp, imp_new, 1)
+    elif LS_DELTA_UI_MARKER + " import" not in txt and "BigMultiToggle" in txt:
+        pass  # already imported somehow
+
+    create_anchor = '    self._personality_toggle = BigMultiParamToggle("driving personality"'
+    if create_anchor not in txt:
+        print("  [toggles.py] personality toggle anchor not found -- low-speed delta UI NOT applied")
+        return
+    create_block = (
+        f"    # {want_sig} (niro-tune, removable)\n"
+        f"    _lsd_opts = {opts_lit}\n"
+        "    try:\n"
+        f"      _lsd_cur = open(\"{LS_DELTA_FILE}\").read().strip()\n"
+        "    except Exception:\n"
+        f"      _lsd_cur = \"{LS_DELTA_DEFAULT}\"\n"
+        "    if _lsd_cur in (\"off\", \"\"):\n"
+        f"      _lsd_cur = \"{LS_DELTA_DEFAULT}\"\n"
+        "    if _lsd_cur not in _lsd_opts:\n"
+        f"      _lsd_cur = \"{LS_DELTA_DEFAULT}\"\n"
+        "    def _lsd_cb(v):\n"
+        f"      open(\"{LS_DELTA_FILE}\", \"w\").write(v)\n"
+        "    self._ls_delta_toggle = BigMultiToggle(\"low-speed steer delta\", _lsd_opts, select_callback=_lsd_cb)\n"
+        "    self._ls_delta_toggle.set_value(_lsd_cur)\n"
+        "\n"
+    )
+    txt = txt.replace(create_anchor, create_block + create_anchor, 1)
+
+    widgets_anchor = "    self._scroller.add_widgets([\n      self._personality_toggle,\n"
+    widgets_new = ("    self._scroller.add_widgets([\n"
+                   "      self._ls_delta_toggle,  # LS-DELTA-UI first\n"
+                   "      self._personality_toggle,\n")
+    if widgets_anchor not in txt:
+        print("  [toggles.py] add_widgets anchor not found -- low-speed delta UI NOT applied")
+        return
+    txt = txt.replace(widgets_anchor, widgets_new, 1)
+
+    with open(TOGGLESUI, "w") as f:
+        f.write(txt)
+    print(f"  [toggles.py] low-speed delta multitoggle added ({LS_DELTA_UI_MARKER}, "
+          f"{' / '.join(LS_DELTA_OPTIONS)})")
 
 
 def patch_kp_damp_baked():
@@ -400,23 +561,30 @@ def main():
     # mid-speed KP damping (baked into latcontrol_torque INTERP_SPEEDS/KP_INTERP)
     patch_kp_damp_baked()
 
-    # lane-change jerk smoothing (baked) + strip removed tune toggles
+    # lane-change jerk smoothing (baked) + strip retired tune toggles
     patch_lane_smooth_controlsd()
-    ensure_carcontroller_stock()
     remove_tune_toggles_from_developer()
     remove_tune_toggles_ui()
 
+    # experimental low-speed STEER_DELTA (carcontroller + toggles UI; after UI strip so re-apply sticks)
+    patch_ls_delta_carcontroller()
+    patch_ls_delta_ui()
+
     apply_personal_patches()
 
-    # sanity: panda limits must equal (torque, rate-up, rate-down) or the panda rejects steering
-    if (STEER_MAX, STEER_DELTA_UP, STEER_DELTA_DOWN) != (MAX_TORQUE, MAX_RATE_UP, MAX_RATE_DOWN):
-        sys.exit("ERROR: openpilot and panda steering limits disagree -- panda would fault. Fix constants.")
+    # sanity: panda torque must match; panda rates are a CEILING for the experimental peak
+    if STEER_MAX != MAX_TORQUE:
+        sys.exit("ERROR: openpilot STEER_MAX and panda max_torque disagree -- panda would fault. Fix constants.")
+    if MAX_RATE_UP < LS_DELTA_PEAK_UP or MAX_RATE_DOWN < LS_DELTA_PEAK_DOWN:
+        sys.exit("ERROR: panda max_rate below experimental low-speed peak -- panda would fault. Fix constants.")
     if MAX_RT_DELTA < MAX_RATE_UP * 25 * 1.25:
         sys.exit("ERROR: max_rt_delta too small for rate_up over the 250ms RT window. Fix constants.")
     # sanity: openpilot must yield to the driver no later than the panda expects (panda ceiling = 250)
     if STEER_DRIVER_ALLOWANCE > 250:
         sys.exit("ERROR: STEER_DRIVER_ALLOWANCE above the panda's driver_torque_allowance (250) -- panda would block steering.")
-    msg = ("OK: patched (torque 409, delta 3/4, driver allowance 100, seed, "
+    msg = (f"OK: patched (torque 409, delta baseline {STEER_DELTA_UP}/{STEER_DELTA_DOWN}, "
+           f"panda ceiling {MAX_RATE_UP}/{MAX_RATE_DOWN}/rt{MAX_RT_DELTA}, "
+           f"LS-DELTA {'/'.join(LS_DELTA_OPTIONS)}, driver allowance 100, seed, "
            "KP damping baked, LC smoothing baked).")
     print(msg)
 

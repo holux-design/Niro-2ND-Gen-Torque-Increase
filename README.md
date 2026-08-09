@@ -95,9 +95,15 @@ The self-tune **seed** in `override.toml` is also set to **latAccel 4.0 / fricti
 | Change | Stock → Tune | Effect |
 |---|---|---|
 | **`STEER_MAX`** | 270 → **409** | ~50% higher max steering torque. Stronger turn-in and curve holding; may saturate in very tight turns. |
-| **`STEER_DELTA_UP`** | 2 → **3** | Faster ramp into steering. |
-| **`STEER_DELTA_DOWN`** | 3 → **4** | Faster ramp out of steering on turn exit. |
-| **Panda limits** | matched to above | `max_torque 409`, `max_rate_up 3`, `max_rate_down 4`, `max_rt_delta 100`. Mismatch causes panda rejection / faults. |
+| **`STEER_DELTA_UP`** | 2 → **3** | Highway / off baseline ramp into steering. |
+| **`STEER_DELTA_DOWN`** | 3 → **4** | Highway / off baseline ramp out of steering on turn exit. |
+| **Panda rate ceiling** | matched peak | `max_torque 409`, `max_rate_up 10`, `max_rate_down 8`, `max_rt_delta 375`. Ceiling for experimental low-speed delta; openpilot must stay ≤ these every frame. |
+
+### Experimental: low-speed STEER_DELTA (toggleable)
+
+| Change | Effect |
+|---|---|
+| **`carcontroller.py` + Toggles UI** | Below **17 m/s**, optional pairs **4/4 / 6/6 / 8/8 / 10/8** (Star Pilot peak). ≥17 m/s always **3/4**. Default **default (3/4)**. Mid-drive switch via first Toggles item. |
 
 ### Driver takeover feel (openpilot only — no panda reflash)
 
@@ -164,7 +170,7 @@ Re-flashing is straightforward and is the reliable fallback if patched Python wo
 
 Edit constants at the top of `scripts/patch_opendbc.py`, then `./apply.sh --reboot`.
 
-Keep matched: `STEER_MAX` == `MAX_TORQUE`, `STEER_DELTA_DOWN` == `MAX_RATE_DOWN`, `MAX_RATE_UP` ≥ 6, `STEER_DRIVER_ALLOWANCE` ≤ 250.
+Keep: `STEER_MAX` == `MAX_TORQUE`, panda `MAX_RATE_*` ≥ experimental peak (`LS_DELTA_PEAK_*`), `STEER_DRIVER_ALLOWANCE` ≤ 250.
 
 Changing panda-side values changes the firmware signature and triggers a reflash on reboot.
 

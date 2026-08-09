@@ -18,7 +18,7 @@ restore "$OP/selfdrive/selfdrived/events.py"
 restore "$OP/selfdrive/monitoring/policy.py"
 restore "$OP/selfdrive/ui/mici/layouts/settings/developer.py"
 restore "$OP/panda/board/obj/panda_h7.bin.signed"
-dev 'rm -f /data/dynamic_turn_in /data/lane_smooth /data/steer_unwind /data/fast_unwind 2>/dev/null || true'
+dev 'rm -f /data/dynamic_turn_in /data/lane_smooth /data/steer_unwind /data/fast_unwind /data/ls_steer_delta /data/kp_damp 2>/dev/null || true'
 dev "chown comma:comma $OP/panda/board/obj/panda_h7.bin.signed 2>/dev/null || true"
 
 echo
