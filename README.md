@@ -74,10 +74,16 @@ The repo ships a **minimal** `settings/params-backup.json` (safe to commit). It 
 | `EnforceTorqueControl` | ON | Torque controller **v1** (required for KP damping) |
 | `TorqueControlTune` | 1.0 | Selects v1.0 specifically |
 | `TorqueParamsOverrideEnabled` | ON | Enables manual latAccel / friction override |
-| `TorqueParamsOverrideLatAccelFactor` | **4.0** | Live steering gain at 409 torque scale |
+| `TorqueParamsOverrideLatAccelFactor` | **4.2** | Live steering gain at 409 torque scale |
 | `TorqueParamsOverrideFriction` | **0.09** | Live friction at 409 torque scale |
 | `CustomTorqueParams` | ON | Enables custom torque param UI |
 | `LiveTorqueParamsToggle` | OFF | Self-tune off; manual values drive behavior |
+| `AutoLaneChangeTimer` | **Nudgeless** (`1`) | Auto lane change without steering nudge |
+| `AutoLaneChangeBsmDelay` | ON | Delay ALC when BSM sees a vehicle |
+| `LaneChangeBehavior` | **Smoothest** (`2`) | 0.12→1.0 over 8s S-ease LC jerk cap |
+| `LaneTurnDesire` | ON | Use lane turn desires |
+| `IsMetric` | ON | Metric units |
+| `ModelManager_ActiveBundle` | **Rebellious Hope Model** | Active driving model (force-restored; not BACKUP upstream) |
 | **`DisableUpdates`** | **ON** | **Stops sunnypilot auto-updates that would overwrite this patch** |
 
 > **Important:** sunnypilot's overlay-update system can replace `/data/openpilot` on reboot and wipe these patches. **`DisableUpdates=1` is set intentionally** while running this tune. Re-enable updates only after reverting.
@@ -99,11 +105,11 @@ The self-tune **seed** in `override.toml` is also set to **latAccel 4.0 / fricti
 | **`STEER_DELTA_DOWN`** | 3 → **4** | Highway / off baseline ramp out of steering on turn exit. |
 | **Panda rate ceiling** | matched peak | `max_torque 409`, `max_rate_up 10`, `max_rate_down 8`, `max_rt_delta 375`. Ceiling for experimental low-speed delta; openpilot must stay ≤ these every frame. |
 
-### Experimental: low-speed STEER_DELTA (toggleable)
+### Low-speed agility (SunnyLink torque settings)
 
 | Change | Effect |
 |---|---|
-| **`carcontroller.py` + Toggles UI** | Below **17 m/s**, optional pairs **4/4 / 6/6 / 8/8 / 10/8** (Star Pilot peak). ≥17 m/s always **3/4**. Default **default (3/4)**. Mid-drive switch via first Toggles item. |
+| **`LowSpeedAgility`** (default ON) | ON: `<17 m/s` → **10/8**, else **3/4**. OFF: always **3/4**. |
 
 ### Driver takeover feel (openpilot only — no panda reflash)
 
@@ -115,13 +121,20 @@ The self-tune **seed** in `override.toml` is also set to **latAccel 4.0 / fricti
 
 | Change | Effect |
 |---|---|
-| **`latcontrol_torque.py`** KP tail | At 36–108 km/h, proportional gain reduced (**2.0 → 1.4 → 1.1 → 0.7**). Cuts city-speed stick-slip oscillation. Requires torque controller **v1.0**. |
+| **`latcontrol_torque.py`** KP tail | At 36–130 km/h, proportional gain reduced (**2.0 → 1.4 → 1.1 → 0.7 → 0.5**). Cuts city stick-slip and Autobahn weave. Requires torque controller **v1.0**. |
 
-### Lane-change smoothing (always on)
+### Highway friction deadzone (≥30 m/s only)
 
 | Change | Effect |
 |---|---|
-| **`controlsd.py`** | Caps lateral **jerk** during lane changes: **12%** of ISO initially, smoothstep-eased to full over **8 s** (S-curve start). Softens high-speed LC initiation vs the older linear 30%/6s bake. Accel ceiling untouched. |
+| **`latcontrol_torque.py`** `HWY-FRICTION-DZ` | Above **108 km/h**, **0.40°** equiv deadzone into `get_friction` — kills on-center F-hunt on straights. Below 30 m/s unchanged. |
+| **`latcontrol_torque.py`** `HWY-FRICTION-NOJERK` | Above **108 km/h**, friction uses **error only** (no `JERK_GAIN*jerk`) so path jerk cannot reopen F through the deadzone. |
+
+### Lane Change Behavior (SunnyLink + device)
+
+| Change | Effect |
+|---|---|
+| **`LaneChangeBehavior`** | **Model-native** / **Smooth** (0.12→1 over 5s S-ease) / **Smoothest** (0.12→1 over 8s S-ease, default). Caps lateral jerk only during lane changes. |
 
 ### What this does **not** change
 
