@@ -127,8 +127,9 @@ The self-tune **seed** in `override.toml` is also set to **latAccel 4.0 / fricti
 
 | Change | Effect |
 |---|---|
-| **`latcontrol_torque.py`** `HWY-FRICTION-DZ` | Above **108 km/h**, **0.40°** equiv deadzone into `get_friction` — kills on-center F-hunt on straights. Below 30 m/s unchanged. |
+| **`latcontrol_torque.py`** `HWY-FRICTION-DZ` | Above **108 km/h**, **1.0°** equiv deadzone into `get_friction` — kills on-center F-hunt on straights. Below 30 m/s unchanged. |
 | **`latcontrol_torque.py`** `HWY-FRICTION-NOJERK` | Above **108 km/h**, friction uses **error only** (no `JERK_GAIN*jerk`) so path jerk cannot reopen F through the deadzone. |
+| **`latcontrol_torque.py`** `HWY-FRICTION-CONT` | Above **108 km/h**, the deadzone is subtracted from the friction error, so friction ramps up from zero past the deadzone instead of switching to full — targets a ~1.4 Hz wobble after highway lane changes. |
 
 ### Lane Change Behavior (SunnyLink + device)
 

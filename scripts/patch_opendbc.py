@@ -97,10 +97,33 @@ LS_DELTA_TORQUE_UI_MARKER = "LS-AGILITY-UI"
 # Do NOT set a global steeringAngleDeadzoneDeg — that would also soften <30 m/s.
 # HWY-FRICTION-NOJERK: stock feeds error+JERK_GAIN*jerk into get_friction; on highway the
 # jerk term punches through a small deadzone (route 40). Above HWY_FRICTION_DZ_MPS use error only.
+# HWY-FRICTION-CONT: stock apply_center_deadzone zeroes the error inside the deadzone but does not
+# subtract it outside. With the 1.0 deg deadzone (~0.18 m/s2 @125 km/h) next to FRICTION_THRESHOLD
+# (0.2) that made friction a 0 / full on-off switch -> ~1.4 Hz wobble after highway lane changes
+# (15 Nov bookmarks). Above HWY_FRICTION_DZ_MPS subtract the deadzone so friction ramps from zero.
 HWY_FRICTION_DZ_MARKER = "HWY-FRICTION-DZ"
 HWY_FRICTION_NOJERK_MARKER = "HWY-FRICTION-NOJERK"
+HWY_FRICTION_CONT_MARKER = "HWY-FRICTION-CONT"
 HWY_FRICTION_DZ_MPS    = 30.0   # ~108 km/h
-HWY_FRICTION_DZ_DEG    = 0.40   # angle-equivalent deadzone fed into get_friction only
+HWY_FRICTION_DZ_DEG    = 1.0    # angle-equivalent deadzone fed into get_friction only
+
+# Raised lateral-accel ceiling (Params-gated). Stock clip_curvature caps desired lat accel at
+# MAX_LATERAL_ACCEL_NO_ROLL = 3.0 m/s2 (+roll) -> "Turn Exceeds Steering Limit" in right turns
+# with ~10-15% torque headroom left (Nov 13-16 logs). On -> 3.4. Left turns already hit 409 torque.
+LAT_ACCEL_MARKER  = "RAISED-LAT-ACCEL"
+LAT_ACCEL_UI_MARKER = "RAISED-LAT-ACCEL-UI"
+LAT_ACCEL_MICI_MARKER = "RAISED-LAT-ACCEL-MICI"
+LAT_ACCEL_MICI_LABEL = "raised lat accel (3.4)"
+LAT_ACCEL_PARAM   = "RaisedLatAccel"
+LAT_ACCEL_PARAM_DEFAULT = "0"  # off = stock 3.0
+LAT_ACCEL_STOCK   = 3.0
+LAT_ACCEL_RAISED  = 3.4
+LAT_ACCEL_TITLE   = "Raised Lat Accel"
+LAT_ACCEL_DESC    = (f"Max lateral acceleration openpilot may request in turns. "
+                     f"Off: {LAT_ACCEL_STOCK} m/s² (stock). On: {LAT_ACCEL_RAISED} m/s².")
+LAT_ACCEL_DETAILS = (f"Raises the planner curvature clip (MAX_LATERAL_ACCEL_NO_ROLL) from {LAT_ACCEL_STOCK} to "
+                     f"{LAT_ACCEL_RAISED} m/s². Follows the model's line more closely in tight turns instead of "
+                     f"running wide. Does not raise steering torque (409).")
 # ------------------------------------------------------------------------------
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "/data/openpilot"
@@ -353,6 +376,14 @@ def patch_low_speed_agility_param_key():
     )
 
 
+def patch_raised_lat_accel_param_key():
+    return patch_param_key(
+        LAT_ACCEL_PARAM,
+        f'PERSISTENT | BACKUP, BOOL, "{LAT_ACCEL_PARAM_DEFAULT}"',
+        LAT_ACCEL_UI_MARKER,
+    )
+
+
 def rebuild_params_pyx_so():
     """Recompile/link params_pyx.so so the new params_keys.h entry is live.
     Prebuilt images lack a full SCons tree; rebuild from compile_commands.json."""
@@ -419,6 +450,7 @@ def rebuild_params_pyx_so():
         "p = Params()\n"
         f"assert b'{LC_SMOOTH_PARAM}' in p.all_keys(), 'missing {LC_SMOOTH_PARAM}'\n"
         f"assert b'{LS_DELTA_PARAM}' in p.all_keys(), 'missing {LS_DELTA_PARAM}'\n"
+        f"assert b'{LAT_ACCEL_PARAM}' in p.all_keys(), 'missing {LAT_ACCEL_PARAM}'\n"
         f"p.put('{LC_SMOOTH_PARAM}', {LC_SMOOTH_DEFAULT})\n"
         f"p.put_bool('{LS_DELTA_PARAM}', True)\n"
         "for path in ("
@@ -1037,7 +1069,9 @@ def patch_hwy_friction_dz():
 
 def patch_hwy_friction_nojerk():
     """Above HWY_FRICTION_DZ_MPS: get_friction(error) only — omit JERK_GAIN*jerk.
-    Stock error+jerk punched through the small highway deadzone (route 40 residual weave)."""
+    Stock error+jerk punched through the small highway deadzone (route 40 residual weave).
+    Same block: subtract the deadzone from that error (HWY-FRICTION-CONT) so friction ramps
+    from zero past the deadzone instead of stepping to full."""
     if not os.path.exists(LATCTRL):
         print(f"  WARNING: {LATCTRL} not found -- highway friction no-jerk NOT applied")
         return
@@ -1047,32 +1081,42 @@ def patch_hwy_friction_nojerk():
                  f"{HWY_FRICTION_DZ_MPS}")
     stock = ("    ff += get_friction(error + JERK_GAIN * desired_lateral_jerk, "
              "lateral_accel_deadzone, FRICTION_THRESHOLD, self.torque_params)\n")
+    cont_signature = (f"{HWY_FRICTION_CONT_MARKER}: above {HWY_FRICTION_DZ_MPS} m/s subtract the deadzone "
+                      f"so friction ramps from 0 instead of stepping to full")
     patched = (
         f"    # {signature} m/s (niro-tune, removable)\n"
         f"    _fric_err = error if CS.vEgo >= {HWY_FRICTION_DZ_MPS} else "
         f"error + JERK_GAIN * desired_lateral_jerk\n"
-        f"    ff += get_friction(_fric_err, lateral_accel_deadzone, "
+        f"    # {cont_signature} (niro-tune, removable)\n"
+        f"    _fric_dz = lateral_accel_deadzone\n"
+        f"    if CS.vEgo >= {HWY_FRICTION_DZ_MPS}:\n"
+        f"      _fric_err = math.copysign(max(abs(_fric_err) - lateral_accel_deadzone, 0.0), _fric_err)\n"
+        f"      _fric_dz = 0.0\n"
+        f"    ff += get_friction(_fric_err, _fric_dz, "
         f"FRICTION_THRESHOLD, self.torque_params)\n"
     )
-    if signature in txt and "_fric_err = error if CS.vEgo >=" in txt:
-        print(f"  [latcontrol_torque.py] highway friction no-jerk already baked "
-              f"({HWY_FRICTION_NOJERK_MARKER}, no change)")
+    if patched in txt:
+        print(f"  [latcontrol_torque.py] highway friction no-jerk + continuous deadzone already baked "
+              f"({HWY_FRICTION_NOJERK_MARKER}, {HWY_FRICTION_CONT_MARKER}, no change)")
         return
     if HWY_FRICTION_NOJERK_MARKER in txt or "_fric_err =" in txt:
+        # prior block (with or without the CONT lines): swap it for the current one in place
         txt2, n = re.subn(
-            rf"    # {HWY_FRICTION_NOJERK_MARKER}:.*?\n    _fric_err = .*?\n    ff \+= get_friction\(_fric_err, .*?\n",
-            "",
+            rf"    # {HWY_FRICTION_NOJERK_MARKER}:[^\n]*\n    _fric_err = .*?    ff \+= get_friction\(_fric_err, [^\n]*\n",
+            lambda _m: patched,
             txt,
             count=1,
+            flags=re.S,
         )
         if not n:
             print(f"  [latcontrol_torque.py] prior {HWY_FRICTION_NOJERK_MARKER} could not strip -- upgrade by hand")
             return
-        txt = txt2
-        print(f"  [latcontrol_torque.py] prior {HWY_FRICTION_NOJERK_MARKER} stripped, re-baking")
-        if stock not in txt:
-            # after strip we need stock line back for replace; if already removed, inject patched at ff+=get_friction remnant
-            pass
+        backup(LATCTRL)
+        with open(LATCTRL, "w") as f:
+            f.write(txt2)
+        print(f"  [latcontrol_torque.py] prior {HWY_FRICTION_NOJERK_MARKER} block upgraded "
+              f"(>={HWY_FRICTION_DZ_MPS} m/s error-only + continuous deadzone; {HWY_FRICTION_CONT_MARKER})")
+        return
     if stock not in txt:
         # already using a non-stock form without our marker — try generic replace
         generic, n = re.subn(
@@ -1086,8 +1130,8 @@ def patch_hwy_friction_nojerk():
             backup(LATCTRL)
             with open(LATCTRL, "w") as f:
                 f.write(generic)
-            print(f"  [latcontrol_torque.py] highway friction no-jerk baked "
-                  f"(>={HWY_FRICTION_DZ_MPS} m/s error-only; {HWY_FRICTION_NOJERK_MARKER})")
+            print(f"  [latcontrol_torque.py] highway friction no-jerk + continuous deadzone baked "
+                  f"(>={HWY_FRICTION_DZ_MPS} m/s; {HWY_FRICTION_NOJERK_MARKER}, {HWY_FRICTION_CONT_MARKER})")
             return
         print("  [latcontrol_torque.py] get_friction(error+jerk) anchor not found -- "
               "highway friction no-jerk NOT applied")
@@ -1096,8 +1140,196 @@ def patch_hwy_friction_nojerk():
     txt = txt.replace(stock, patched, 1)
     with open(LATCTRL, "w") as f:
         f.write(txt)
-    print(f"  [latcontrol_torque.py] highway friction no-jerk baked "
-          f"(>={HWY_FRICTION_DZ_MPS} m/s error-only; {HWY_FRICTION_NOJERK_MARKER})")
+    print(f"  [latcontrol_torque.py] highway friction no-jerk + continuous deadzone baked "
+          f"(>={HWY_FRICTION_DZ_MPS} m/s; {HWY_FRICTION_NOJERK_MARKER}, {HWY_FRICTION_CONT_MARKER})")
+
+
+def _raised_lat_accel_block():
+    return (
+        f"    # {LAT_ACCEL_MARKER}: {LAT_ACCEL_PARAM} -> clip_curvature lat-accel ceiling "
+        f"{LAT_ACCEL_STOCK}/{LAT_ACCEL_RAISED} (niro-tune, removable)\n"
+        "    if not hasattr(self, \"_rla\"):\n"
+        "      import openpilot.selfdrive.controls.lib.drive_helpers as _rla_dh\n"
+        "      self._rla = {\"dh\": _rla_dh, \"n\": 0}\n"
+        "    self._rla[\"n\"] += 1\n"
+        "    if self._rla[\"n\"] % 50 == 1:\n"
+        "      try:\n"
+        f"        _rla_on = self.params.get_bool(\"{LAT_ACCEL_PARAM}\")\n"
+        "      except Exception:\n"
+        "        _rla_on = False\n"
+        "      # clip_curvature reads this module global at call time\n"
+        f"      self._rla[\"dh\"].MAX_LATERAL_ACCEL_NO_ROLL = {LAT_ACCEL_RAISED} if _rla_on else {LAT_ACCEL_STOCK}\n"
+    )
+
+
+def patch_raised_lat_accel_controlsd():
+    """Param-gated MAX_LATERAL_ACCEL_NO_ROLL (3.0 stock / 3.4 raised), set just before clip_curvature."""
+    if not os.path.exists(CONTROLSD):
+        print(f"  WARNING: {CONTROLSD} not found -- raised lat accel NOT applied")
+        return
+    with open(CONTROLSD) as f:
+        txt = f.read()
+    block = _raised_lat_accel_block()
+    if block in txt:
+        print(f"  [controlsd.py] raised lat accel already present ({LAT_ACCEL_MARKER}, no change)")
+        return
+    if LAT_ACCEL_MARKER in txt:
+        txt2, n = re.subn(
+            rf"    # {LAT_ACCEL_MARKER}:.*?\n(?:.*\n)*?      self\._rla\[\"dh\"\]\.MAX_LATERAL_ACCEL_NO_ROLL = .*\n",
+            "", txt, count=1)
+        if not n:
+            print(f"  [controlsd.py] prior {LAT_ACCEL_MARKER} could not strip -- upgrade by hand")
+            return
+        txt = txt2
+        print(f"  [controlsd.py] prior {LAT_ACCEL_MARKER} stripped, re-baking")
+    clip_anchor = ("    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, "
+                   "new_desired_curvature, lp.roll)\n")
+    if txt.count(clip_anchor) != 1:
+        print("  [controlsd.py] clip_curvature anchor not found -- raised lat accel NOT applied (upstream refactor?)")
+        return
+    backup(CONTROLSD)
+    txt = txt.replace(clip_anchor, block + clip_anchor, 1)
+    with open(CONTROLSD, "w") as f:
+        f.write(txt)
+    print(f"  [controlsd.py] raised lat accel baked ({LAT_ACCEL_PARAM}: {LAT_ACCEL_STOCK}/{LAT_ACCEL_RAISED} m/s2)")
+
+
+def patch_raised_lat_accel_torque_ui():
+    """Add the Raised Lat Accel toggle to the device torque settings, after low-speed agility."""
+    if not os.path.exists(TORQUE_SETTINGS_UI):
+        print(f"  WARNING: {TORQUE_SETTINGS_UI} not found -- {LAT_ACCEL_TITLE} UI NOT applied")
+        return
+    with open(TORQUE_SETTINGS_UI) as f:
+        txt = f.read()
+    desc = LAT_ACCEL_DESC.replace("²", "^2")  # device font has no superscript glyph
+    create_block = (
+        f"    # {LAT_ACCEL_UI_MARKER}: {LAT_ACCEL_TITLE} (niro-tune, removable)\n"
+        f"    self._raised_lat_accel = toggle_item_sp(\n"
+        f"      param=\"{LAT_ACCEL_PARAM}\",\n"
+        f"      title=lambda: tr(\"{LAT_ACCEL_TITLE}\"),\n"
+        f"      description=lambda: tr(\"{desc}\"),\n"
+        f"    )\n"
+        f"\n"
+    )
+    item_line = f"      self._raised_lat_accel,  # {LAT_ACCEL_UI_MARKER}\n"
+    if create_block in txt and item_line in txt:
+        print(f"  [torque_settings.py] {LAT_ACCEL_TITLE} already present ({LAT_ACCEL_UI_MARKER}, no change)")
+        return
+    if LAT_ACCEL_UI_MARKER in txt:
+        txt = re.sub(rf"    # {LAT_ACCEL_UI_MARKER}:.*?\n(?:.*\n)*?    \)\n\n", "", txt, count=1)
+        txt = txt.replace(item_line, "", 1)
+        if LAT_ACCEL_UI_MARKER in txt:
+            print(f"  [torque_settings.py] prior {LAT_ACCEL_UI_MARKER} could not strip -- upgrade by hand")
+            return
+    create_anchor = "    self._torque_friction = option_item_sp(\n"
+    item_anchor = f"      self._low_speed_agility,  # {LS_DELTA_TORQUE_UI_MARKER}\n"
+    if item_anchor not in txt:
+        item_anchor = "      self._torque_friction,\n"
+    if create_anchor not in txt or item_anchor not in txt:
+        print(f"  [torque_settings.py] anchors not found -- {LAT_ACCEL_TITLE} UI NOT applied")
+        return
+    backup(TORQUE_SETTINGS_UI)
+    txt = txt.replace(create_anchor, create_block + create_anchor, 1)
+    txt = txt.replace(item_anchor, item_anchor + item_line, 1)
+    with open(TORQUE_SETTINGS_UI, "w") as f:
+        f.write(txt)
+    print(f"  [torque_settings.py] appended {LAT_ACCEL_TITLE} ({LAT_ACCEL_UI_MARKER})")
+
+
+def patch_raised_lat_accel_mici_ui():
+    """Add the Raised Lat Accel toggle to the mici (comma 4) Toggles menu."""
+    if not os.path.exists(TOGGLESUI):
+        print(f"  WARNING: {TOGGLESUI} not found -- mici {LAT_ACCEL_TITLE} toggle NOT applied")
+        return
+    with open(TOGGLESUI) as f:
+        txt = f.read()
+    marker = f"  # {LAT_ACCEL_MICI_MARKER}"
+    create_line = (f"    self._raised_lat_accel = BigParamControl(\"{LAT_ACCEL_MICI_LABEL}\", "
+                   f"\"{LAT_ACCEL_PARAM}\"){marker}\n")
+    widget_line = f"      self._raised_lat_accel,{marker}\n"
+    refresh_line = f"      (\"{LAT_ACCEL_PARAM}\", self._raised_lat_accel),{marker}\n"
+    if create_line in txt and widget_line in txt and refresh_line in txt:
+        print(f"  [toggles.py] {LAT_ACCEL_TITLE} already present ({LAT_ACCEL_MICI_MARKER}, no change)")
+        return
+    txt = "".join(ln for ln in txt.splitlines(keepends=True) if LAT_ACCEL_MICI_MARKER not in ln)
+    create_anchor = "    self._personality_toggle = BigMultiParamToggle("
+    widget_anchor = "      self._personality_toggle,\n"
+    refresh_anchor = "      (\"ExperimentalMode\", self._experimental_btn),\n"
+    if not all(a in txt for a in (create_anchor, widget_anchor, refresh_anchor)):
+        print(f"  [toggles.py] anchors not found -- mici {LAT_ACCEL_TITLE} toggle NOT applied")
+        return
+    backup(TOGGLESUI)
+    txt = txt.replace(create_anchor, create_line + create_anchor, 1)
+    txt = txt.replace(widget_anchor, widget_line + widget_anchor, 1)
+    txt = txt.replace(refresh_anchor, refresh_anchor + refresh_line, 1)
+    with open(TOGGLESUI, "w") as f:
+        f.write(txt)
+    print(f"  [toggles.py] added {LAT_ACCEL_TITLE} to mici Toggles ({LAT_ACCEL_MICI_MARKER})")
+
+
+def patch_sunnylink_raised_lat_accel():
+    """Append the RaisedLatAccel toggle to SunnyLink torque_settings (yaml source + built json)."""
+    yaml_item = (f"    - key: {LAT_ACCEL_PARAM}\n"
+                 f"      widget: toggle\n"
+                 f"      title: {LAT_ACCEL_TITLE}\n"
+                 f"      description: |-\n        {LAT_ACCEL_DESC}\n"
+                 f"      details: |-\n        {LAT_ACCEL_DETAILS}\n")
+    json_item = {"key": LAT_ACCEL_PARAM, "widget": "toggle", "title": LAT_ACCEL_TITLE,
+                 "description": LAT_ACCEL_DESC, "details": LAT_ACCEL_DETAILS}
+
+    if os.path.exists(STEERING_YAML):
+        with open(STEERING_YAML) as f:
+            ytxt = f.read()
+        if yaml_item in ytxt:
+            print(f"  [steering.yaml] {LAT_ACCEL_PARAM} already present (no change)")
+        else:
+            ytxt = re.sub(rf"    - key: {LAT_ACCEL_PARAM}\n(?:      .*\n|        .*\n)+", "", ytxt, count=1)
+            anchor = "- id: lane_change\n"
+            if anchor not in ytxt:
+                print("  [steering.yaml] lane_change anchor not found -- YAML NOT patched")
+            else:
+                backup(STEERING_YAML)
+                ytxt = ytxt.replace(anchor, yaml_item + anchor, 1)
+                with open(STEERING_YAML, "w") as f:
+                    f.write(ytxt)
+                print(f"  [steering.yaml] appended {LAT_ACCEL_PARAM} to torque settings")
+
+    if not os.path.exists(SETTINGS_UI_JSON):
+        print(f"  WARNING: {SETTINGS_UI_JSON} not found -- SunnyLink JSON NOT patched")
+        return
+    import json
+    with open(SETTINGS_UI_JSON) as f:
+        data = json.load(f)
+
+    def find_torque_items(obj):
+        if isinstance(obj, dict):
+            if obj.get("id") == "torque_settings" and isinstance(obj.get("items"), list):
+                return obj["items"]
+            children = obj.values()
+        elif isinstance(obj, list):
+            children = obj
+        else:
+            return None
+        for v in children:
+            found = find_torque_items(v)
+            if found is not None:
+                return found
+        return None
+
+    items = find_torque_items(data)
+    if items is None:
+        print("  [settings_ui.json] torque_settings not found -- SunnyLink JSON NOT patched")
+        return
+    if next((it for it in items if it.get("key") == LAT_ACCEL_PARAM), None) == json_item:
+        print(f"  [settings_ui.json] {LAT_ACCEL_PARAM} already present (no change)")
+        return
+    items[:] = [it for it in items if it.get("key") != LAT_ACCEL_PARAM]
+    items.append(json_item)
+    backup(SETTINGS_UI_JSON)
+    with open(SETTINGS_UI_JSON, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    print(f"  [settings_ui.json] appended {LAT_ACCEL_PARAM} to torque settings")
 
 
 def main():
@@ -1155,12 +1387,13 @@ def main():
     # lane-change behavior: Params key + rebuild so SunnyLink/device UI can write it
     key_ok = patch_lane_change_behavior_param_key()
     key_ok = patch_low_speed_agility_param_key() or key_ok
+    key_ok = patch_raised_lat_accel_param_key() or key_ok
     if key_ok:
         need_rebuild = True
         try:
             out = __import__("subprocess").check_output(
                 ["strings", PARAMS_PYX_SO], text=True, errors="ignore")
-            need_rebuild = (LC_SMOOTH_PARAM not in out) or (LS_DELTA_PARAM not in out)
+            need_rebuild = any(k not in out for k in (LC_SMOOTH_PARAM, LS_DELTA_PARAM, LAT_ACCEL_PARAM))
         except Exception:
             need_rebuild = True
         if need_rebuild:
@@ -1178,6 +1411,12 @@ def main():
     remove_ls_delta_ui()
     patch_low_speed_agility_torque_ui()
     patch_sunnylink_low_speed_agility()
+
+    # RaisedLatAccel: after LC-SMOOTH / LS UI so their restore-from-backup re-bakes can't drop it
+    patch_raised_lat_accel_controlsd()
+    patch_raised_lat_accel_torque_ui()
+    patch_raised_lat_accel_mici_ui()
+    patch_sunnylink_raised_lat_accel()
     try:
         os.remove("/data/ls_steer_delta")
         print("  [/data/ls_steer_delta] removed")
@@ -1202,7 +1441,7 @@ def main():
            f"panda ceiling {MAX_RATE_UP}/{MAX_RATE_DOWN}/rt{MAX_RT_DELTA}, "
            f"{LS_DELTA_PARAM}→{LS_DELTA_UP}/{LS_DELTA_DOWN}<{LS_DELTA_SPEED_MPS}m/s, "
            f"KP@36={KP_DAMP_KP.rsplit(',', 1)[-1].strip(' ]')}, "
-           f"hwy friction dz {HWY_FRICTION_DZ_DEG}deg>={HWY_FRICTION_DZ_MPS}m/s + nojerk, "
+           f"hwy friction dz {HWY_FRICTION_DZ_DEG}deg>={HWY_FRICTION_DZ_MPS}m/s + nojerk + continuous, "
            f"LC behavior param {LC_SMOOTH_PARAM} default={LC_SMOOTH_DEFAULT}, "
            "driver allowance 100, seed).")
     print(msg)

@@ -35,6 +35,8 @@ else
   dev "rm -f /tmp/patch_personal.py 2>/dev/null || true"
 fi
 dev "$VENV/bin/python3 /tmp/patch_opendbc.py $OP"
+# params_pyx rebuild smoke test writes params as root; manager (comma) must read them or boot fails
+dev "chown -R comma:comma /data/params && echo 'param ownership -> comma:comma'"
 if [ -f "$PERSONAL" ]; then
   POST=$(python3 -c "import sys; sys.path.insert(0, '$HERE/scripts'); import patch_personal; print(patch_personal.post_apply_shell_commands())")
   [ -n "$POST" ] && dev "$POST"
